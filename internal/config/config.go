@@ -1124,7 +1124,21 @@ func (c Credential) validate(i int, found *problems) {
 	validatePlacement(c.Placement, i, found)
 }
 
+// validatePlacement reports what is wrong with a placement. A placement that
+// passes the field checks must also pass credential.NewWriter, so the
+// document refuses every placement the writer refuses.
 func validatePlacement(placement Placement, i int, found *problems) {
+	before := len(*found)
+	validatePlacementFields(placement, i, found)
+	if len(*found) > before {
+		return
+	}
+	if _, err := credential.NewWriter(placement); err != nil {
+		found.addf("endpoints[%d]: %v", i, err)
+	}
+}
+
+func validatePlacementFields(placement Placement, i int, found *problems) {
 	switch placement.Kind {
 	case PlacementHeader:
 		validateHeaderPlacement(placement, i, found)

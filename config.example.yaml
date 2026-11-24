@@ -60,6 +60,8 @@ policy:
   cluster_cidrs: ["10.42.0.0/16", "10.43.0.0/16"]   # joined to the platform deny list
   deny_list_exceptions: []                          # announced on every start; never 169.254.169.254
 
+# The placement says where the credential goes. A Basic, Keycard-API-Key or
+# Keycard-Password token from the exchange goes where the token says instead.
 endpoints:
   - url: "https://api.github.com/"                # host, port and path; also the exchange's resource
     credential:

@@ -1,8 +1,11 @@
-// Package credential writes a credential into an outbound request at the
-// place an endpoint names, and supplies the credential to write.
+// Package credential writes a credential into an outbound request and
+// supplies the credential to write.
 //
-// The placement wins. The proxy replaces whatever value the workload sent at
-// that place and writes the credential where the workload sent nothing.
+// A credential goes where the endpoint placement says. A Basic,
+// Keycard-API-Key or Keycard-Password token from the exchange goes where the
+// token says instead, and the proxy removes what the workload sent at the
+// placement and in Authorization. The proxy replaces any value the workload sent where it
+// writes. It writes the credential whether or not the workload sent a value.
 //
 // A credential never reaches a log line or an audit record. The proxy
 // records a method, a path without its query, and a host, and it passes
@@ -14,10 +17,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
+	"github.com/keycardai/go-sdk/oauth"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -73,6 +79,54 @@ type Placement struct {
 	User string `json:"user"`
 }
 
+// Issued is a credential a Source returns.
+type Issued struct {
+	// Value is the credential. It is the password of a Basic or
+	// Keycard-Password token.
+	Value string
+	// Token is the token exchange response when the token says where the
+	// credential goes. A Basic token names the user in user_id. A
+	// Keycard-API-Key or Keycard-Password token has a method. Token is nil
+	// when the credential goes to the endpoint placement.
+	Token *oauth.TokenResponse
+}
+
+// Writer returns a writer that follows the token when Token is set, and
+// placement otherwise. It refuses a placement NewWriter refuses in both
+// cases. An error from it denies the request with credential_unavailable.
+//
+//nolint:ireturn // polymorphism intended
+func (i Issued) Writer(placement Placement) (Writer, error) {
+	writer, err := NewWriter(placement)
+	if err != nil {
+		return nil, err
+	}
+	if i.Token != nil {
+		return newMethodWriter(i.Token, placement)
+	}
+	if err := Validate(i.Value); err != nil {
+		return nil, err
+	}
+	return writer, nil
+}
+
+// WireForms returns the secrets Redact covers for the credential. A
+// Keycard-Password token writes the username as well as the credential. A
+// Basic token writes the base64 of user_id, a colon and the credential.
+func (i Issued) WireForms(placement Placement) []string {
+	if i.Token == nil {
+		return WireForms(placement, i.Value)
+	}
+	forms := []string{i.Value}
+	if i.Token.Username != "" {
+		forms = append(forms, i.Token.Username)
+	}
+	if i.Token.UserID != "" {
+		forms = append(forms, base64.StdEncoding.EncodeToString([]byte(i.Token.UserID+":"+i.Value)))
+	}
+	return forms
+}
+
 // Source supplies the credential for a resource.
 type Source interface {
 	// Credential returns the credential for the resource identifier an
@@ -80,7 +134,7 @@ type Source interface {
 	// the request with credential_unavailable.
 	//
 	// Implementations must not leak the secret in the error contents.
-	Credential(ctx context.Context, resource string) (string, error)
+	Credential(ctx context.Context, resource string) (Issued, error)
 	// Describe names the source for the start-up announcement and the admin
 	// socket. It never includes a credential.
 	Describe() string
@@ -201,6 +255,107 @@ func (w queryWriter) Write(out *http.Request, credential string) error {
 	return nil
 }
 
+// methodWriter sets the fields a token names: Authorization for a Basic
+// token, and the fields of the method for a Keycard-API-Key or
+// Keycard-Password token.
+type methodWriter struct {
+	presentation oauth.TokenPresentation
+	placement    Placement
+}
+
+// allowHeader refuses the headers oauth.DefaultAllowHeader refuses and the
+// headers BannedHeaderName bans.
+var allowHeader = oauth.WithPlacementAllowHeader(func(name string) bool { //nolint:gochecknoglobals // a fixed option
+	return oauth.DefaultAllowHeader(name) && !BannedHeaderName(name)
+})
+
+// newMethodWriter refuses a token the proxy cannot write: an unknown
+// token_type, a Basic token without a user_id or with a colon in it, a
+// method that breaks a rule of the token type, a method that
+// names a header allowHeader refuses, or a value that cannot go where the
+// method puts it.
+//
+//nolint:ireturn // polymorphism intended
+func newMethodWriter(token *oauth.TokenResponse, placement Placement) (Writer, error) {
+	presentation, err := oauth.NewTokenPresentation(token, allowHeader)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPlacement, err)
+	}
+	return methodWriter{presentation: presentation, placement: placement}, nil
+}
+
+// Write removes Authorization and what the workload sent at the endpoint
+// placement, then sets each field the token names. It replaces every
+// value the workload sent under a header, parameter or cookie name the method
+// names. Fields of one kind go in name order. Query parameters and
+// cookies the method does not name keep their order and bytes. Write ignores
+// credential and writes the token the writer was built from.
+func (w methodWriter) Write(out *http.Request, _ string) error {
+	out.Header.Del("Authorization")
+	switch w.placement.Kind {
+	case KindHeader:
+		out.Header.Del(w.placement.Name)
+	case KindQuery:
+		out.URL.RawQuery = dropQueryParam(out.URL.RawQuery, w.placement.Name)
+	case KindBasic:
+		out.URL.User = nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(w.presentation.Headers)) {
+		out.Header.Set(name, w.presentation.Headers[name])
+	}
+	for _, name := range slices.Sorted(maps.Keys(w.presentation.Query)) {
+		out.URL.RawQuery = appendQueryParam(dropQueryParam(out.URL.RawQuery, name), name, w.presentation.Query[name])
+	}
+	for _, name := range slices.Sorted(maps.Keys(w.presentation.Cookies)) {
+		setCookie(out.Header, name, w.presentation.Cookies[name])
+	}
+	return nil
+}
+
+// dropQueryParam removes every parameter of rawQuery whose form-decoded name
+// is name. The other parameters, empty ones included, keep their order and
+// bytes.
+func dropQueryParam(rawQuery, name string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	kept := []string{}
+	for param := range strings.SplitSeq(rawQuery, "&") {
+		key, _, _ := strings.Cut(param, "=")
+		if decoded, err := url.QueryUnescape(key); err == nil && decoded == name {
+			continue
+		}
+		kept = append(kept, param)
+	}
+	return strings.Join(kept, "&")
+}
+
+// appendQueryParam adds name=value, form-encoded, at the end of rawQuery.
+func appendQueryParam(rawQuery, name, value string) string {
+	param := url.QueryEscape(name) + "=" + url.QueryEscape(value)
+	if rawQuery == "" {
+		return param
+	}
+	return rawQuery + "&" + param
+}
+
+// setCookie removes every cookie named name from the Cookie headers, compared
+// with case, and leaves one Cookie header with name=value at the end.
+func setCookie(header http.Header, name, value string) {
+	kept := []string{}
+	for _, line := range header.Values("Cookie") {
+		for cookie := range strings.SplitSeq(line, ";") {
+			cookie = strings.TrimSpace(cookie)
+			key, _, _ := strings.Cut(cookie, "=")
+			if cookie == "" || strings.TrimSpace(key) == name {
+				continue
+			}
+			kept = append(kept, cookie)
+		}
+	}
+	header.Set("Cookie", strings.Join(append(kept, name+"="+value), "; "))
+}
+
 // basicWriter sets Authorization to the RFC 7617 credentials of the
 // placement user and the credential.
 type basicWriter struct {
@@ -254,18 +409,22 @@ func WireForms(placement Placement, secret string) []string {
 
 // Redact replaces every occurrence of each secret in text with Marker. A
 // query placement percent-encodes the credential into the URL, so the
-// escaped form is replaced as well as the raw one. An empty secret leaves
-// the text alone.
+// escaped form is replaced as well as the raw one. Longer forms go first, so
+// a secret inside another secret does not leave part of the longer one in the
+// text. An empty secret leaves the text alone.
 //
 // Pass the result of WireForms as secrets, or nil when there is no
 // credential.
 func Redact(text string, secrets []string) string {
+	forms := []string{}
 	for _, secret := range secrets {
-		if secret == "" {
-			continue
+		if secret != "" {
+			forms = append(forms, secret, url.QueryEscape(secret))
 		}
-		text = strings.ReplaceAll(text, secret, Marker)
-		text = strings.ReplaceAll(text, url.QueryEscape(secret), Marker)
+	}
+	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	for _, form := range forms {
+		text = strings.ReplaceAll(text, form, Marker)
 	}
 	return text
 }
