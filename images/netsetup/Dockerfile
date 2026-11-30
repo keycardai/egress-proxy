@@ -10,7 +10,7 @@
 #
 # The build stage runs on the build platform and cross-compiles for the
 # target, so a multi-platform build emulates only the apt step.
-FROM --platform=$BUILDPLATFORM golang:1.27-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
@@ -20,7 +20,7 @@ COPY . .
 # CGO off, so the binary runs on any base image.
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/egress-netsetup ./cmd/egress-netsetup
 
-FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 # egress-netsetup refuses any iptables binary that reports the nf_tables
 # backend, so it resolves the legacy binaries. The iptables package holds
 # iptables-legacy, ip6tables-legacy and their restore binaries, and the
