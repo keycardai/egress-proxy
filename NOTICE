@@ -967,9 +967,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-github.com/urfave/cli/v3 v3.13.0
+github.com/urfave/cli/v3 v3.14.0
 License: MIT
-Source: https://github.com/urfave/cli/blob/v3.13.0/LICENSE
+Source: https://github.com/urfave/cli/blob/v3.14.0/LICENSE
 
 MIT License
 
@@ -1237,9 +1237,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/net v0.60.0
+golang.org/x/net v0.61.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/net/+/v0.60.0:LICENSE
+Source: https://cs.opensource.google/go/x/net/+/v0.61.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
@@ -1271,9 +1271,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/sync v0.23.0
+golang.org/x/sync v0.24.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/sync/+/v0.23.0:LICENSE
+Source: https://cs.opensource.google/go/x/sync/+/v0.24.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
@@ -1305,9 +1305,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/sys/unix v0.48.0
+golang.org/x/sys/unix v0.49.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/sys/+/v0.48.0:LICENSE
+Source: https://cs.opensource.google/go/x/sys/+/v0.49.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
@@ -1339,9 +1339,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/text v0.42.0
+golang.org/x/text v0.43.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/text/+/v0.42.0:LICENSE
+Source: https://cs.opensource.google/go/x/text/+/v0.43.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
