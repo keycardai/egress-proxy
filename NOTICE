@@ -217,9 +217,9 @@ third-party archives.
 
 
 ----------------------------------------------------------------------------
-github.com/elazarl/goproxy v1.9.2
+github.com/elazarl/goproxy v1.9.5
 License: BSD-3-Clause
-Source: https://github.com/elazarl/goproxy/blob/v1.9.2/LICENSE
+Source: https://github.com/elazarl/goproxy/blob/v1.9.5/LICENSE
 
 Copyright (c) 2012 Elazar Leibovich. All rights reserved.
 
@@ -935,9 +935,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-github.com/moby/sys/capability v0.4.0
+github.com/moby/sys/capability v0.5.0
 License: BSD-2-Clause
-Source: https://github.com/moby/sys/blob/capability/v0.4.0/capability/LICENSE
+Source: https://github.com/moby/sys/blob/capability/v0.5.0/capability/LICENSE
 
 Copyright 2023 The Capability Authors.
 Copyright 2013 Suryandaru Triandana <syndtr@gmail.com>
@@ -995,9 +995,9 @@ SOFTWARE.
 
 
 ----------------------------------------------------------------------------
-go.yaml.in/yaml/v2 v2.4.4
+go.yaml.in/yaml/v2 v2.4.5
 License: Apache-2.0
-Source: https://github.com/yaml/go-yaml/blob/v2.4.4/LICENSE
+Source: https://github.com/yaml/go-yaml/blob/v2.4.5/LICENSE
 
                                  Apache License
                            Version 2.0, January 2004
