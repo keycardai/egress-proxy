@@ -92,22 +92,18 @@ type Issued struct {
 }
 
 // Writer returns a writer that follows the token when Token is set, and
-// placement otherwise. It refuses a placement NewWriter refuses in both
+// placement otherwise. It refuses a placement CheckPlacement refuses in both
 // cases. An error from it denies the request with credential_unavailable.
 //
 //nolint:ireturn // polymorphism intended
 func (i Issued) Writer(placement Placement) (Writer, error) {
-	writer, err := NewWriter(placement)
-	if err != nil {
+	if err := CheckPlacement(placement); err != nil {
 		return nil, err
 	}
 	if i.Token != nil {
 		return newMethodWriter(i.Token, placement)
 	}
-	if err := Validate(i.Value); err != nil {
-		return nil, err
-	}
-	return writer, nil
+	return NewWriter(placement, i.Value)
 }
 
 // WireForms returns the secrets Redact covers for the credential. A
@@ -140,14 +136,14 @@ type Source interface {
 	Describe() string
 }
 
-// Writer puts a credential into an outbound request at one placement. A
-// writer that reports an error leaves the request as it found it, and the
-// proxy denies the request with credential_unavailable. Never forward a
-// request whose write failed.
+// Writer puts the credential it was built with into an outbound request. A
+// writer holds the only copy of its credential. A writer that reports an
+// error leaves the request as it found it, and the proxy denies the request
+// with credential_unavailable. Never forward a request whose write failed.
 //
 // Implementations must not leak the secret in the error contents.
 type Writer interface {
-	Write(out *http.Request, credential string) error
+	Write(out *http.Request) error
 }
 
 // BannedHeaderName reports whether a header placement cannot use name. The
@@ -171,71 +167,87 @@ func ValidBasicUser(user string) bool {
 	return user != "" && !strings.ContainsRune(user, ':') && strings.IndexFunc(user, isControl) < 0
 }
 
-// NewWriter returns the writer for a placement. An error from it denies the
-// request with credential_unavailable.
-//
-//nolint:ireturn // polymorphism intended
-func NewWriter(placement Placement) (Writer, error) {
+// CheckPlacement refuses a placement the proxy cannot write. A config
+// document refuses every placement CheckPlacement refuses.
+func CheckPlacement(placement Placement) error {
 	switch placement.Kind {
 	case KindHeader:
-		return newHeaderWriter(placement)
+		return checkHeaderPlacement(placement)
 	case KindQuery:
-		return newQueryWriter(placement)
+		if placement.Name == "" {
+			return fmt.Errorf("%w: the query placement names no parameter", errPlacement)
+		}
+		return nil
 	case KindBasic:
-		return newBasicWriter(placement)
+		return checkBasicPlacement(placement)
+	default:
+		return fmt.Errorf("%w: %q is not a placement kind", errPlacement, placement.Kind)
+	}
+}
+
+func checkHeaderPlacement(placement Placement) error {
+	if !httpguts.ValidHeaderFieldName(placement.Name) {
+		return fmt.Errorf("%w: %q is not a header name", errPlacement, placement.Name)
+	}
+	if BannedHeaderName(placement.Name) {
+		return fmt.Errorf("%w: a header placement cannot name %q", errPlacement, placement.Name)
+	}
+	if !strings.Contains(placement.Template, Token) {
+		return fmt.Errorf("%w: the header template holds no %s", errPlacement, Token)
+	}
+	return nil
+}
+
+func checkBasicPlacement(placement Placement) error {
+	if placement.User == "" {
+		return fmt.Errorf("%w: the basic placement names no user", errPlacement)
+	}
+	if !ValidBasicUser(placement.User) {
+		return fmt.Errorf("%w: a basic placement user must not contain a colon or a control character", errPlacement)
+	}
+	return nil
+}
+
+// NewWriter returns the writer that puts credential at placement. It refuses
+// a placement CheckPlacement refuses and a credential Validate refuses. An
+// error from it denies the request with credential_unavailable.
+//
+//nolint:ireturn // polymorphism intended
+func NewWriter(placement Placement, credential string) (Writer, error) {
+	if err := CheckPlacement(placement); err != nil {
+		return nil, err
+	}
+	if err := Validate(credential); err != nil {
+		return nil, err
+	}
+	switch placement.Kind {
+	case KindHeader:
+		return headerWriter{name: placement.Name, value: strings.ReplaceAll(placement.Template, Token, credential)}, nil
+	case KindQuery:
+		return queryWriter{name: placement.Name, value: credential}, nil
+	case KindBasic:
+		return basicWriter{user: placement.User, password: credential}, nil
 	default:
 		return nil, fmt.Errorf("%w: %q is not a placement kind", errPlacement, placement.Kind)
 	}
 }
 
-//nolint:ireturn // polymorphism intended
-func newHeaderWriter(placement Placement) (Writer, error) {
-	if !httpguts.ValidHeaderFieldName(placement.Name) {
-		return nil, fmt.Errorf("%w: %q is not a header name", errPlacement, placement.Name)
-	}
-	if BannedHeaderName(placement.Name) {
-		return nil, fmt.Errorf("%w: a header placement cannot name %q", errPlacement, placement.Name)
-	}
-	if !strings.Contains(placement.Template, Token) {
-		return nil, fmt.Errorf("%w: the header template holds no %s", errPlacement, Token)
-	}
-	return headerWriter{name: placement.Name, template: placement.Template}, nil
-}
-
-//nolint:ireturn // polymorphism intended
-func newQueryWriter(placement Placement) (Writer, error) {
-	if placement.Name == "" {
-		return nil, fmt.Errorf("%w: the query placement names no parameter", errPlacement)
-	}
-	return queryWriter{name: placement.Name}, nil
-}
-
-//nolint:ireturn // polymorphism intended
-func newBasicWriter(placement Placement) (Writer, error) {
-	if placement.User == "" {
-		return nil, fmt.Errorf("%w: the basic placement names no user", errPlacement)
-	}
-	if !ValidBasicUser(placement.User) {
-		return nil, fmt.Errorf("%w: a basic placement user must not contain a colon or a control character", errPlacement)
-	}
-	return basicWriter{user: placement.User}, nil
-}
-
 // headerWriter sets one header to the template with the credential in it.
 type headerWriter struct {
-	name     string
-	template string
+	name  string
+	value string
 }
 
 // Write replaces every value the workload sent under the header name.
-func (w headerWriter) Write(out *http.Request, credential string) error {
-	out.Header.Set(w.name, strings.ReplaceAll(w.template, Token, credential))
+func (w headerWriter) Write(out *http.Request) error {
+	out.Header.Set(w.name, w.value)
 	return nil
 }
 
 // queryWriter sets one query parameter to the credential.
 type queryWriter struct {
-	name string
+	name  string
+	value string
 }
 
 // Write replaces every value the workload sent under the parameter name.
@@ -245,12 +257,12 @@ type queryWriter struct {
 // A query that does not parse is left as the workload sent it. Re-encoding
 // one would drop the pairs that did not parse, and the request would reach
 // the upstream shorter than it was written.
-func (w queryWriter) Write(out *http.Request, credential string) error {
+func (w queryWriter) Write(out *http.Request) error {
 	values, err := url.ParseQuery(out.URL.RawQuery)
 	if err != nil {
 		return fmt.Errorf("%w: the request query does not parse: %w", errQuery, err)
 	}
-	values.Set(w.name, credential)
+	values.Set(w.name, w.value)
 	out.URL.RawQuery = values.Encode()
 	return nil
 }
@@ -288,9 +300,8 @@ func newMethodWriter(token *oauth.TokenResponse, placement Placement) (Writer, e
 // placement, then sets each field the token names. It replaces every
 // value the workload sent under a header, parameter or cookie name the method
 // names. Fields of one kind go in name order. Query parameters and
-// cookies the method does not name keep their order and bytes. Write ignores
-// credential and writes the token the writer was built from.
-func (w methodWriter) Write(out *http.Request, _ string) error {
+// cookies the method does not name keep their order and bytes.
+func (w methodWriter) Write(out *http.Request) error {
 	out.Header.Del("Authorization")
 	switch w.placement.Kind {
 	case KindHeader:
@@ -359,7 +370,8 @@ func setCookie(header http.Header, name, value string) {
 // basicWriter sets Authorization to the RFC 7617 credentials of the
 // placement user and the credential.
 type basicWriter struct {
-	user string
+	user     string
+	password string
 }
 
 // Write replaces every Authorization value the workload sent and removes the
@@ -367,9 +379,9 @@ type basicWriter struct {
 //
 // The placement names the user and the credential is the password.
 // Userinfo in the request line has no effect on what the proxy sends.
-func (w basicWriter) Write(out *http.Request, credential string) error {
+func (w basicWriter) Write(out *http.Request) error {
 	out.URL.User = nil
-	out.SetBasicAuth(w.user, credential)
+	out.SetBasicAuth(w.user, w.password)
 	return nil
 }
 

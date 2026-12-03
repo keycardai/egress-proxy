@@ -414,7 +414,7 @@ func TestRewriteClearsTheUserinfo(t *testing.T) {
 			server := handshakeServer(t, &bytes.Buffer{}, time.Minute, &recordingSink{})
 			fwd := &forward{host: allowedHost, port: 443, requestID: "req-1"}
 			if !tc.noCredential {
-				writer, err := credential.NewWriter(tc.placement)
+				writer, err := credential.NewWriter(tc.placement, secret)
 				require.NoError(t, err, "NewWriter")
 				fwd.setCredential(credential.Issued{Value: secret}, tc.placement)
 				fwd.writer = writer
@@ -563,7 +563,7 @@ func outcomeError(record audit.Record) string {
 // later placement writer inherits needs a double to exercise it.
 type failingWriter struct{ err error }
 
-func (w failingWriter) Write(*http.Request, string) error { return w.err }
+func (w failingWriter) Write(*http.Request) error { return w.err }
 
 // countingRoundTripper answers every round trip that reaches the upstream
 // and counts them.
@@ -601,7 +601,7 @@ func TestAFailedCredentialWriteDenies(t *testing.T) {
 		},
 		{
 			name:       "the writer succeeds",
-			writer:     workingWriter{},
+			writer:     workingWriter{secret: secret},
 			wantStatus: http.StatusOK, wantReason: policy.ReasonEndpointAllowed,
 			wantTrips: 1, wantVerdict: policy.VerdictAllow,
 		},
@@ -654,9 +654,9 @@ func TestAFailedCredentialWriteDenies(t *testing.T) {
 }
 
 // workingWriter stands in for a placement writer that writes.
-type workingWriter struct{}
+type workingWriter struct{ secret string }
 
-func (workingWriter) Write(out *http.Request, secret string) error {
-	out.Header.Set("Authorization", "Bearer "+secret)
+func (w workingWriter) Write(out *http.Request) error {
+	out.Header.Set("Authorization", "Bearer "+w.secret)
 	return nil
 }

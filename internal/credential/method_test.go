@@ -198,7 +198,7 @@ func TestAMethodWinsOverThePlacement(t *testing.T) {
 				sent = tc.sent
 			}
 			out := request(t, target, sent)
-			require.NoError(t, writer.Write(out, issued.Value), "Write")
+			require.NoError(t, writer.Write(out), "Write")
 			assert.Equal(t, tc.wantQuery, out.URL.RawQuery, "outbound query")
 			assert.Equal(t, tc.wantHeader, out.Header, "outbound headers")
 		})
@@ -260,7 +260,7 @@ func TestAMethodClearsTheEndpointPlacement(t *testing.T) {
 					"X-Api-Key":     {workloadSent},
 					"Cookie":        {"session=abc; sid=" + workloadSent},
 				})
-			require.NoError(t, writer.Write(out, issued.Value), "Write")
+			require.NoError(t, writer.Write(out), "Write")
 			assert.Equal(t, tc.wantQuery, out.URL.RawQuery, "outbound query")
 			assert.Equal(t, tc.wantHeader, out.Header, "outbound headers")
 			assert.Equal(t, tc.wantUser, out.URL.User, "outbound userinfo")
@@ -317,7 +317,7 @@ func TestABasicTokenGoesUnderTheZoneUser(t *testing.T) {
 			writer, err := issued.Writer(tc.placement)
 			require.NoError(t, err, "Writer")
 			out := workloadRequest(t)
-			require.NoError(t, writer.Write(out, issued.Value), "Write")
+			require.NoError(t, writer.Write(out), "Write")
 			assert.Equal(t, tc.wantQuery, out.URL.RawQuery, "outbound query")
 			assert.Equal(t, tc.wantHeader, out.Header, "outbound headers")
 		})
@@ -325,7 +325,7 @@ func TestABasicTokenGoesUnderTheZoneUser(t *testing.T) {
 }
 
 // TestAMethodNeedsAPlacementTheProxyCanWrite checks that a token with a
-// method does not excuse an endpoint placement NewWriter refuses.
+// method does not excuse an endpoint placement CheckPlacement refuses.
 func TestAMethodNeedsAPlacementTheProxyCanWrite(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -482,7 +482,7 @@ func TestAnIssuedCredentialWithoutAMethodUsesThePlacement(t *testing.T) {
 	writer, err := credential.Issued{Value: secret}.Writer(bearerPlacement)
 	require.NoError(t, err, "Writer")
 	out := workloadRequest(t)
-	require.NoError(t, writer.Write(out, secret), "Write")
+	require.NoError(t, writer.Write(out), "Write")
 	assert.Equal(t, "Bearer "+secret, out.Header.Get("Authorization"), "the placement header")
 
 	_, err = credential.Issued{Value: "a\nb"}.Writer(bearerPlacement)

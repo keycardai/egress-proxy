@@ -258,11 +258,10 @@ type forward struct {
 	// requestID is the id on the record for this request. A refusal the
 	// reverse proxy answers names it, so every deny names a record.
 	requestID string
-	// secret is the endpoint's credential and writer is where it goes. Both
-	// are empty for an endpoint that names none. wireForms are the secrets
-	// redact covers, from credential.Issued.WireForms.
+	// writer writes the endpoint's credential. It is nil for an endpoint
+	// that names none. wireForms are the secrets redact covers, from
+	// credential.Issued.WireForms.
 	writer    credential.Writer
-	secret    string
 	wireForms []string
 	// writeErr is what the credential writer reported. The round trip
 	// refuses a forward that has one.
@@ -277,10 +276,9 @@ type forward struct {
 	status int
 }
 
-// setCredential records the credential and its wire forms together, so redact
-// covers every form the writer sends.
+// setCredential records the wire forms of the credential, so redact covers
+// every form the writer sends.
 func (f *forward) setCredential(issued credential.Issued, placement credential.Placement) {
-	f.secret = issued.Value
 	f.wireForms = issued.WireForms(placement)
 }
 
@@ -485,7 +483,7 @@ func (s *Server) rewrite(proxied *httputil.ProxyRequest) {
 	if fwd.writer == nil {
 		return
 	}
-	if err := fwd.writer.Write(proxied.Out, fwd.secret); err != nil {
+	if err := fwd.writer.Write(proxied.Out); err != nil {
 		// Rewrite cannot abort a forward. The round trip rejects this forward
 		// before it reaches the upstream.
 		fwd.writeErr = err
