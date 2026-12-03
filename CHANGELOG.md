@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.0](https://github.com/keycardai/egress-proxy/compare/v0.2.2...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* write Basic, Keycard-API-Key and Keycard-Password where the zone says ([#74](https://github.com/keycardai/egress-proxy/issues/74)) ([2a21050](https://github.com/keycardai/egress-proxy/commit/2a21050e2ad854938327a57957993cb16e0cd2f4))
+
+
+### Bug Fixes
+
+* build with Go 1.27.4 for the net/http security fix; add CODEOWNERS ([#69](https://github.com/keycardai/egress-proxy/issues/69)) ([dcf3506](https://github.com/keycardai/egress-proxy/commit/dcf350699d832726bc3d20c9538c502edde727ca))
+
 ## [0.2.2](https://github.com/keycardai/egress-proxy/compare/v0.2.1...v0.2.2) (2026-10-20)
 
 
