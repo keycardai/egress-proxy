@@ -295,14 +295,20 @@ func (b *limitedBody) Close() error {
 // Credential exchanges for the resource's access token. It returns
 // credential.ErrExchangeDenied or credential.ErrExchangeFailed for a failure.
 // The proxy maps each error to the denial reason with the same name.
-func (s *Source) Credential(ctx context.Context, resource string) (string, error) {
+//
+// For a Bearer token, Credential returns only the access token, which goes
+// where the endpoint placement says. For any other token_type, Credential
+// also returns the token response, which says where the credential goes. A
+// Basic token goes in Authorization under the zone's user_id. Issued.Writer
+// refuses a token_type it does not know.
+func (s *Source) Credential(ctx context.Context, resource string) (credential.Issued, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 
 	// Both mechanisms ignore the prepare options, so they are nil.
 	request, err := s.application.PrepareTokenExchangeRequest(ctx, s.subject, resource, nil)
 	if err != nil {
-		return "", fmt.Errorf("%w: %w", credential.ErrExchangeFailed, err)
+		return credential.Issued{}, fmt.Errorf("%w: %w", credential.ErrExchangeFailed, err)
 	}
 	// PrepareTokenExchangeRequest types the subject as an access token. This
 	// exchange sends the substitute-user type.
@@ -310,9 +316,42 @@ func (s *Source) Credential(ctx context.Context, resource string) (string, error
 
 	response, err := s.client.ExchangeToken(ctx, *request)
 	if err != nil {
-		return "", classify(err)
+		return credential.Issued{}, classify(err)
 	}
-	return response.AccessToken, nil
+	if placedByEndpoint(response.TokenType) {
+		return credential.Issued{Value: response.AccessToken}, nil
+	}
+	return credential.Issued{Value: response.AccessToken, Token: response}, nil
+}
+
+// placedByEndpoint reports whether a token_type goes where the endpoint
+// placement says. Only Bearer does. The SDK reports a response without
+// token_type as Bearer. RFC 6749 section 5.1 compares token_type without
+// regard to case. The comparison folds ASCII letters only, as the SDK does,
+// so a token_type the SDK refuses never goes to the endpoint placement.
+func placedByEndpoint(tokenType string) bool {
+	return equalFoldASCII(tokenType, oauth.TokenTypeBearer)
+}
+
+// equalFoldASCII reports whether a and b are equal when ASCII letters are
+// compared without regard to case. Every other byte must match exactly.
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
 
 // Describe names the zone, the user, and the mechanism. It never includes the

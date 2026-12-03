@@ -163,10 +163,10 @@ func TestWriterReplacesWhatTheWorkloadSent(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			writer, err := credential.NewWriter(tc.placement)
+			writer, err := credential.NewWriter(tc.placement, secret)
 			require.NoError(t, err, "NewWriter")
 			out := request(t, tc.target, tc.header)
-			err = writer.Write(out, secret)
+			err = writer.Write(out)
 			if tc.wantErr == "" {
 				require.NoError(t, err, "Write")
 			} else {
@@ -245,7 +245,8 @@ func TestNewWriterRefusals(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			writer, err := credential.NewWriter(tc.placement)
+			require.ErrorContains(t, credential.CheckPlacement(tc.placement), tc.wantErr, "CheckPlacement")
+			writer, err := credential.NewWriter(tc.placement, secret)
 			require.ErrorContains(t, err, tc.wantErr, "NewWriter")
 			assert.Nil(t, writer, "a refused placement has no writer")
 		})
@@ -289,7 +290,7 @@ func TestNewWriterRefusesABannedHeaderName(t *testing.T) {
 			assert.True(t, credential.BannedHeaderName(tc.name), "BannedHeaderName: %s", tc.group)
 			writer, err := credential.NewWriter(credential.Placement{
 				Kind: credential.KindHeader, Name: tc.name, Template: "Bearer " + credential.Token,
-			})
+			}, secret)
 			require.ErrorContains(t, err, "a header placement cannot name "+strconv.Quote(tc.name), "NewWriter")
 			assert.Nil(t, writer, "a refused placement has no writer")
 		})
@@ -319,7 +320,7 @@ func TestNewWriterAcceptsAHeaderName(t *testing.T) {
 			assert.False(t, credential.BannedHeaderName(name), "BannedHeaderName")
 			writer, err := credential.NewWriter(credential.Placement{
 				Kind: credential.KindHeader, Name: name, Template: "Bearer " + credential.Token,
-			})
+			}, secret)
 			require.NoError(t, err, "NewWriter")
 			assert.NotNil(t, writer, "an accepted placement has a writer")
 		})

@@ -20,6 +20,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/keycardai/go-sdk/oauth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -413,9 +414,10 @@ func TestRewriteClearsTheUserinfo(t *testing.T) {
 			server := handshakeServer(t, &bytes.Buffer{}, time.Minute, &recordingSink{})
 			fwd := &forward{host: allowedHost, port: 443, requestID: "req-1"}
 			if !tc.noCredential {
-				writer, err := credential.NewWriter(tc.placement)
+				writer, err := credential.NewWriter(tc.placement, secret)
 				require.NoError(t, err, "NewWriter")
-				fwd.setCredential(writer, tc.placement, secret)
+				fwd.setCredential(credential.Issued{Value: secret}, tc.placement)
+				fwd.writer = writer
 			}
 			in := httptest.NewRequestWithContext(
 				context.WithValue(t.Context(), forwardKey{}, fwd),
@@ -460,7 +462,18 @@ func TestEmitForwardedRedactsTheCredential(t *testing.T) {
 	const wantBasicText = `Get "https://git.example/repo.git": Basic ` + credential.Marker + " refused"
 
 	withSecret := func(fwd *forward, placement credential.Placement) *forward {
-		fwd.setCredential(nil, placement, secret)
+		fwd.setCredential(credential.Issued{Value: secret}, placement)
+		return fwd
+	}
+
+	// A Keycard-Password method writes the username as well as the password.
+	passwordText := `Get "https://api.example/?user=svc%40corp&pass=` + escaped + `": refused`
+	const wantPasswordText = `Get "https://api.example/?user=` + credential.Marker +
+		`&pass=` + credential.Marker + `": refused`
+	withPassword := func(fwd *forward) *forward {
+		fwd.setCredential(credential.Issued{Value: secret, Token: &oauth.TokenResponse{
+			AccessToken: secret, TokenType: oauth.TokenTypeKeycardPassword, Username: "svc@corp",
+		}}, queryKeyPlacement)
 		return fwd
 	}
 	deniedError := func(text string) *forward {
@@ -508,6 +521,11 @@ func TestEmitForwardedRedactsTheCredential(t *testing.T) {
 			fwd:   withSecret(&forward{err: textError(basicText)}, basicPlacement),
 			field: outcomeError, want: wantBasicText,
 		},
+		{
+			name:  "an upstream failure naming the username and password a method writes",
+			fwd:   withPassword(&forward{err: textError(passwordText)}),
+			field: outcomeError, want: wantPasswordText,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -545,7 +563,7 @@ func outcomeError(record audit.Record) string {
 // later placement writer inherits needs a double to exercise it.
 type failingWriter struct{ err error }
 
-func (w failingWriter) Write(*http.Request, string) error { return w.err }
+func (w failingWriter) Write(*http.Request) error { return w.err }
 
 // countingRoundTripper answers every round trip that reaches the upstream
 // and counts them.
@@ -583,7 +601,7 @@ func TestAFailedCredentialWriteDenies(t *testing.T) {
 		},
 		{
 			name:       "the writer succeeds",
-			writer:     workingWriter{},
+			writer:     workingWriter{secret: secret},
 			wantStatus: http.StatusOK, wantReason: policy.ReasonEndpointAllowed,
 			wantTrips: 1, wantVerdict: policy.VerdictAllow,
 		},
@@ -598,7 +616,8 @@ func TestAFailedCredentialWriteDenies(t *testing.T) {
 			server.reverse.Transport = refuseUnwritten{next: upstream}
 
 			fwd := &forward{host: allowedHost, port: 443, requestID: "req-1"}
-			fwd.setCredential(tc.writer, queryKeyPlacement, secret)
+			fwd.setCredential(credential.Issued{Value: secret}, queryKeyPlacement)
+			fwd.writer = tc.writer
 			request := httptest.NewRequestWithContext(
 				context.WithValue(t.Context(), forwardKey{}, fwd),
 				http.MethodGet, "https://"+allowedHost+"/geocode?q=here", nil,
@@ -635,9 +654,9 @@ func TestAFailedCredentialWriteDenies(t *testing.T) {
 }
 
 // workingWriter stands in for a placement writer that writes.
-type workingWriter struct{}
+type workingWriter struct{ secret string }
 
-func (workingWriter) Write(out *http.Request, secret string) error {
-	out.Header.Set("Authorization", "Bearer "+secret)
+func (w workingWriter) Write(out *http.Request) error {
+	out.Header.Set("Authorization", "Bearer "+w.secret)
 	return nil
 }

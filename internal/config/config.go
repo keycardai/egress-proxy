@@ -1124,7 +1124,20 @@ func (c Credential) validate(i int, found *problems) {
 	validatePlacement(c.Placement, i, found)
 }
 
+// validatePlacement reports what is wrong with a placement. A placement that
+// passes the field checks must also pass credential.CheckPlacement.
 func validatePlacement(placement Placement, i int, found *problems) {
+	before := len(*found)
+	validatePlacementFields(placement, i, found)
+	if len(*found) > before {
+		return
+	}
+	if err := credential.CheckPlacement(placement); err != nil {
+		found.addf("endpoints[%d]: %v", i, err)
+	}
+}
+
+func validatePlacementFields(placement Placement, i int, found *problems) {
 	switch placement.Kind {
 	case PlacementHeader:
 		validateHeaderPlacement(placement, i, found)

@@ -937,6 +937,12 @@ func TestParseRefusesInvalidCredentials(t *testing.T) {
 				"a header the connection, the proxy or the upstream's trust depends on",
 		},
 		{
+			name: "a header placement whose name is not a header field name",
+			doc: endpoint("url: https://a.example/\n    credential:\n" +
+				"      placement: {kind: header, name: \"X Api Key\", template: \"{credential}\"}"),
+			wantErr: `endpoints[0]: placement: "X Api Key" is not a header name`,
+		},
+		{
 			name: "a header placement naming a hop-by-hop header",
 			doc: endpoint("url: https://a.example/\n    credential:\n" +
 				"      placement: {kind: header, name: Connection, template: \"{credential}\"}"),

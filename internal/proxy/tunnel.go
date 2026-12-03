@@ -258,11 +258,10 @@ type forward struct {
 	// requestID is the id on the record for this request. A refusal the
 	// reverse proxy answers names it, so every deny names a record.
 	requestID string
-	// secret is the endpoint's credential and writer is where it goes. Both
-	// are empty for an endpoint that names none. wireForms are the secrets
-	// redact covers, from credential.WireForms.
+	// writer writes the endpoint's credential. It is nil for an endpoint
+	// that names none. wireForms are the secrets redact covers, from
+	// credential.Issued.WireForms.
 	writer    credential.Writer
-	secret    string
 	wireForms []string
 	// writeErr is what the credential writer reported. The round trip
 	// refuses a forward that has one.
@@ -277,12 +276,10 @@ type forward struct {
 	status int
 }
 
-// setCredential puts the endpoint credential on the forward together with
-// every form the placement puts on the wire. Set the two together so that
-// redact always covers what the writer sends.
-func (f *forward) setCredential(writer credential.Writer, placement credential.Placement, secret string) {
-	f.writer, f.secret = writer, secret
-	f.wireForms = credential.WireForms(placement, secret)
+// setCredential records the wire forms of the credential, so redact covers
+// every form the writer sends.
+func (f *forward) setCredential(issued credential.Issued, placement credential.Placement) {
+	f.wireForms = issued.WireForms(placement)
 }
 
 // redact replaces every wire form of the endpoint credential in text. Text
@@ -452,20 +449,18 @@ func (s *Server) resolveCredential(ctx context.Context, endpoint policy.Endpoint
 	if s.opts.Credentials == nil {
 		return errNoSource
 	}
-	writer, err := credential.NewWriter(*endpoint.Credential)
-	if err != nil {
-		return err //nolint:wrapcheck // the message already names the placement
-	}
-	secret, err := s.opts.Credentials.Credential(ctx, endpoint.Resource)
+	issued, err := s.opts.Credentials.Credential(ctx, endpoint.Resource)
 	if err != nil {
 		return fmt.Errorf("resource %s: %w", endpoint.Resource, err)
 	}
 	// Attach the secret as soon as it exists, so redact covers every failure
 	// after this point. A forward the proxy denies never reaches the writer.
-	fwd.setCredential(writer, *endpoint.Credential, secret)
-	if err := credential.Validate(secret); err != nil {
+	fwd.setCredential(issued, *endpoint.Credential)
+	writer, err := issued.Writer(*endpoint.Credential)
+	if err != nil {
 		return fmt.Errorf("resource %s: %w", endpoint.Resource, err)
 	}
+	fwd.writer = writer
 	return nil
 }
 
@@ -488,7 +483,7 @@ func (s *Server) rewrite(proxied *httputil.ProxyRequest) {
 	if fwd.writer == nil {
 		return
 	}
-	if err := fwd.writer.Write(proxied.Out, fwd.secret); err != nil {
+	if err := fwd.writer.Write(proxied.Out); err != nil {
 		// Rewrite cannot abort a forward. The round trip rejects this forward
 		// before it reaches the upstream.
 		fwd.writeErr = err
