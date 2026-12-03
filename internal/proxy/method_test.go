@@ -83,7 +83,7 @@ func methodEndpoints(port int) []policy.Endpoint {
 	}
 }
 
-// TestAZoneMethodWinsOverTheEndpointPlacement pins what reaches the upstream
+// TestAZoneMethodWinsOverTheEndpointPlacement checks what reaches the upstream
 // for a token with a method. The credential goes where the method says. The
 // proxy removes what the workload sent at the endpoint placement and in
 // Authorization.

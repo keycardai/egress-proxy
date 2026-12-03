@@ -121,7 +121,7 @@ func TestAcceptance(t *testing.T) {
 //
 // The log line includes the target with its query and the Authorization
 // header. One line per header follows it, "  header NAME=VALUE", sorted by
-// name. A scenario can then verify what the proxy wrote into the request.
+// name. A scenario greps these lines to check what the proxy wrote.
 func cmdUpstream(ts *testscript.TestScript, neg bool, args []string) {
 	if neg || len(args) != 1 {
 		ts.Fatalf("usage: upstream DIR")
@@ -254,10 +254,11 @@ var zoneForger = sync.OnceValues(func() (*fakeas.Signer, error) {
 //
 // It grants each named resource the credential beside it and refuses other
 // resources with access_denied. TOKEN names a JSON file in the form of
-// fakeas.Token that holds the token_type, user_id, username and method to return with
-// the credential. A resource without one gets a Bearer token. The zone
-// verifies a client assertion against the key satoken signs with. It writes its CA certificate to DIR/ca.crt,
-// appends one line per token request to DIR/requests.log, and exports its port
+// fakeas.Token, with the token_type, user_id, username and method to return
+// with the credential. A resource without one gets a Bearer token. The zone
+// verifies a client assertion against the key satoken signs with. It writes
+// its CA certificate to DIR/ca.crt, appends one line per token request to
+// DIR/requests.log, and exports its port
 // as $ZONE_PORT. It exports the known client as $ZONE_CLIENT_ID and
 // $ZONE_CLIENT_SECRET. It stops when the script ends.
 func cmdFakeAS(ts *testscript.TestScript, neg bool, args []string) {

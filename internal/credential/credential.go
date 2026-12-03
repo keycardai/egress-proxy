@@ -3,9 +3,10 @@
 //
 // A credential goes where the endpoint placement says. A Basic,
 // Keycard-API-Key or Keycard-Password token from the exchange goes where the
-// token says instead, and the proxy removes what the workload sent at the
-// placement and in Authorization. The proxy replaces any value the workload sent where it
-// writes. It writes the credential whether or not the workload sent a value.
+// token says. For such a token, the proxy first removes what the workload
+// sent at the placement and in Authorization. Where the proxy writes, it
+// replaces any value the workload sent. It writes the credential whether or
+// not the workload sent a value.
 //
 // A credential never reaches a log line or an audit record. The proxy
 // records a method, a path without its query, and a host, and it passes
@@ -137,9 +138,9 @@ type Source interface {
 }
 
 // Writer puts the credential it was built with into an outbound request. A
-// writer holds the only copy of its credential. A writer that reports an
-// error leaves the request as it found it, and the proxy denies the request
-// with credential_unavailable. Never forward a request whose write failed.
+// writer that reports an error leaves the request as it found it, and the
+// proxy denies the request with credential_unavailable. Never forward a
+// request whose write failed.
 //
 // Implementations must not leak the secret in the error contents.
 type Writer interface {
@@ -350,8 +351,9 @@ func appendQueryParam(rawQuery, name, value string) string {
 	return rawQuery + "&" + param
 }
 
-// setCookie removes every cookie named name from the Cookie headers, compared
-// with case, and leaves one Cookie header with name=value at the end.
+// setCookie removes every cookie named name from the Cookie headers and
+// leaves one Cookie header with name=value at the end. Cookie names are
+// case-sensitive.
 func setCookie(header http.Header, name, value string) {
 	kept := []string{}
 	for _, line := range header.Values("Cookie") {

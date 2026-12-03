@@ -355,7 +355,7 @@ func unsigned(t *testing.T, claims jwt.Claims) string {
 	return header + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
 }
 
-// TestTokenResponseMembers pins the token_type, user_id, username and method a
+// TestTokenResponseMembers checks the token_type, user_id, username and method a
 // granted exchange returns. The proxy reads them to decide where the
 // credential goes. A scenario sets them through Options.Tokens.
 func TestTokenResponseMembers(t *testing.T) {

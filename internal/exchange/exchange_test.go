@@ -886,7 +886,7 @@ func TestTheZoneIssuerMustMatchTheConfiguredZone(t *testing.T) {
 	assert.ErrorContains(t, err, "does not match", "the message names the mismatch")
 }
 
-// TestTheTokenTypeDecidesWhoPlacesTheCredential pins which token types go to
+// TestTheTokenTypeDecidesWhoPlacesTheCredential checks which token types go to
 // the endpoint placement and which keep the token response. Only Bearer goes
 // to the placement. An unknown token_type keeps the response, and
 // Issued.Writer refuses it.

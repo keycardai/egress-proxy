@@ -78,8 +78,8 @@ request gets. It does not control what an upstream sends back.
   and the workload.
 - The proxy writes a credential into a request only at the placement the
   endpoint names, or where the zone's token says for a `Basic`,
-  `Keycard-API-Key` or `Keycard-Password` token. The credential does not reach a log line or an
-  audit record.
+  `Keycard-API-Key` or `Keycard-Password` token. The credential does not
+  reach a log line or an audit record.
 - The proxy mints the upstream credential only after the endpoint list allows
   the request. The exchange sends the user name without a signature, so the
   zone's policy must refuse an unauthorized user.

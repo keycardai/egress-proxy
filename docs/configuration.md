@@ -387,9 +387,9 @@ header or a query parameter. The method replaces every value the workload
 sent under the names it uses. The query parameters it writes go after the
 others, in name order. The other parameters keep their order and values.
 
-A `Bearer` token, and every credential from `static_file`, goes
-where the endpoint placement says. Every credentialed endpoint must name a
-placement the proxy can write, whatever token type the zone returns.
+A `Bearer` token, and every credential from `static_file`, goes where the
+endpoint placement says. Every credentialed endpoint must name a placement
+the proxy can write, whatever token type the zone returns.
 
 The proxy denies the request with `credential_unavailable` when the token
 has:
@@ -406,10 +406,9 @@ has:
 
 A basic placement also removes any userinfo from the request line. The
 document names the user and the credential is the password. A `Basic` token
-from the zone names its own user. A user or
-password in a clone URL has no effect on what the proxy sends. Use a basic
-placement for git over HTTPS. The sandbox does not need a credential
-helper.
+from the zone names its own user. A user or password in a clone URL has no
+effect on what the proxy sends. Use a basic placement for git over HTTPS.
+The sandbox does not need a credential helper.
 
 A request that the credential source cannot answer is denied with
 `credential_unavailable`. If the writer cannot write a placement, the request

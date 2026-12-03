@@ -44,8 +44,8 @@ func passwordToken(method string) *oauth.TokenResponse {
 	}
 }
 
-// workloadTarget is the URL the workload asks for: a placeholder in the
-// query parameter some methods name.
+// workloadTarget is the URL the workload asks for. It has a placeholder in
+// the query parameter some methods name.
 const workloadTarget = "https://api.example/v1?q=here&api_key=" + workloadSent
 
 // workloadHeader is what the workload sends: a placeholder at the endpoint
@@ -64,7 +64,7 @@ func workloadRequest(t *testing.T) *http.Request {
 	return request(t, workloadTarget, workloadHeader())
 }
 
-// TestAMethodWinsOverThePlacement pins the outbound request for a token whose
+// TestAMethodWinsOverThePlacement checks the outbound request for a token whose
 // method says where the credential goes. The method replaces what the
 // workload sent there. Authorization never reaches the upstream unless the
 // method writes it.
@@ -205,11 +205,10 @@ func TestAMethodWinsOverThePlacement(t *testing.T) {
 	}
 }
 
-// TestAMethodClearsTheEndpointPlacement pins what reaches the upstream at the
-// endpoint placement when a method puts the credential somewhere else. The
-// workload's value there and its Authorization are removed. Only a basic
-// placement clears the userinfo at the writer. The rewrite clears it for
-// every request.
+// TestAMethodClearsTheEndpointPlacement checks that a method that puts the
+// credential elsewhere removes the workload's value at the endpoint placement
+// and its Authorization. The writer clears the userinfo only for a basic
+// placement. The rewrite clears it for every request.
 func TestAMethodClearsTheEndpointPlacement(t *testing.T) {
 	t.Parallel()
 	cookieKey := token(oauth.TokenTypeKeycardAPIKey, `{"in":"cookie","name":"sid"}`)
@@ -268,7 +267,7 @@ func TestAMethodClearsTheEndpointPlacement(t *testing.T) {
 	}
 }
 
-// TestABasicTokenGoesUnderTheZoneUser pins the outbound request for a Basic
+// TestABasicTokenGoesUnderTheZoneUser checks the outbound request for a Basic
 // token. The token's user_id is the user and its access_token the password,
 // whatever user a basic placement names.
 func TestABasicTokenGoesUnderTheZoneUser(t *testing.T) {
@@ -324,8 +323,9 @@ func TestABasicTokenGoesUnderTheZoneUser(t *testing.T) {
 	}
 }
 
-// TestAMethodNeedsAPlacementTheProxyCanWrite checks that a token with a
-// method does not excuse an endpoint placement CheckPlacement refuses.
+// TestAMethodNeedsAPlacementTheProxyCanWrite checks that Issued.Writer
+// refuses a placement CheckPlacement refuses, even when the token has a
+// method.
 func TestAMethodNeedsAPlacementTheProxyCanWrite(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -361,7 +361,7 @@ func TestAMethodNeedsAPlacementTheProxyCanWrite(t *testing.T) {
 	}
 }
 
-// TestAMethodTheProxyCannotWriteIsRefused pins each refusal and its SDK
+// TestAMethodTheProxyCannotWriteIsRefused checks each refusal and its SDK
 // reason. A refusal denies the request with credential_unavailable.
 func TestAMethodTheProxyCannotWriteIsRefused(t *testing.T) {
 	t.Parallel()
@@ -476,7 +476,7 @@ func TestAMethodTheProxyCannotWriteIsRefused(t *testing.T) {
 
 // TestAnIssuedCredentialWithoutAMethodUsesThePlacement checks that a
 // credential without a token response goes where the endpoint placement
-// says, and that Validate still refuses one the placement cannot write.
+// says, and that Issued.Writer refuses a credential Validate refuses.
 func TestAnIssuedCredentialWithoutAMethodUsesThePlacement(t *testing.T) {
 	t.Parallel()
 	writer, err := credential.Issued{Value: secret}.Writer(bearerPlacement)
