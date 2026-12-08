@@ -31,7 +31,7 @@ require (
 	go.yaml.in/yaml/v2 v2.4.5
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/net v0.61.0
-	golang.org/x/sync v0.24.0
+	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	k8s.io/api v0.37.3
 	k8s.io/apimachinery v0.37.3
