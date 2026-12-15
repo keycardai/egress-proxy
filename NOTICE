@@ -1237,9 +1237,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/net v0.61.0
+golang.org/x/net v0.64.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/net/+/v0.61.0:LICENSE
+Source: https://cs.opensource.google/go/x/net/+/v0.64.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
@@ -1271,9 +1271,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/sync v0.24.0
+golang.org/x/sync v0.25.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/sync/+/v0.24.0:LICENSE
+Source: https://cs.opensource.google/go/x/sync/+/v0.25.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
@@ -1339,9 +1339,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ----------------------------------------------------------------------------
-golang.org/x/text v0.43.0
+golang.org/x/text v0.44.0
 License: BSD-3-Clause
-Source: https://cs.opensource.google/go/x/text/+/v0.43.0:LICENSE
+Source: https://cs.opensource.google/go/x/text/+/v0.44.0:LICENSE
 
 Copyright 2009 The Go Authors.
 
