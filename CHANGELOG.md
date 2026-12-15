@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/keycardai/egress-proxy/compare/v0.3.0...v0.3.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* build with Go 1.27.5 and golang.org/x/net v0.64.0 for the stdlib security fixes ([#93](https://github.com/keycardai/egress-proxy/issues/93)) ([da1e4f3](https://github.com/keycardai/egress-proxy/commit/da1e4f3fc34a14bb2f1571cf570cfa373e111a30))
+
 ## [0.3.0](https://github.com/keycardai/egress-proxy/compare/v0.2.2...v0.3.0) (2026-12-03)
 
 
