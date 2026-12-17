@@ -1,0 +1,18 @@
+# A document that selects device delegation. The proxy runs a device
+# authorization with its workload token, the owner approves it, and a pending
+# answer names approval_url.
+version: 1
+sandbox:
+  id: "sbx-device-delegation"
+identity:
+  zone_url: "https://acme.keycard.cloud"
+  client_id: "egress-gate"
+  workload_token_file: "/run/egress-proxy/oidc-token"
+  delegation: device_code
+  device_code:
+    approval_url: "https://coordinator.example/projects/p-123/requests"
+endpoints:
+  - url: "https://api.github.com/"
+    credential:
+      placement: {kind: header, name: Authorization, template: "Bearer {credential}"}
+  - url: "https://pypi.org/"

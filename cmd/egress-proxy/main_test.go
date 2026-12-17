@@ -666,3 +666,17 @@ func probeAdmin(ctx context.Context, t *testing.T, socket, route string) (int, s
 	require.NoError(t, err, "read /%s", route)
 	return resp.StatusCode, string(body), nil
 }
+
+// TestDeviceDelegationStopsTheStart checks that a valid device-mode document
+// fails to build a credential source, so the process refuses to start with it.
+func TestDeviceDelegationStopsTheStart(t *testing.T) {
+	t.Parallel()
+	document := filepath.Join("..", "..", "internal", "config", "testdata", "compat", "device-delegation.yaml")
+	cfg, err := config.Load(document, config.Overrides{})
+	require.NoError(t, err, "Load")
+	require.Equal(t, config.SourceDeviceCode, cfg.CredentialSource(), "the configured source")
+	source, err := credentialSource(cfg, nil, nil)
+	require.ErrorIs(t, err, errCredentials)
+	require.EqualError(t, err, `credentials: "device_code" is not a source this build reads`)
+	assert.Nil(t, source, "a refused source")
+}
