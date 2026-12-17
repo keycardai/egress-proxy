@@ -6,18 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/keycardai/go-sdk/oauth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -548,130 +544,6 @@ func TestAPolicyRefusalIsExchangeDenied(t *testing.T) {
 	}
 }
 
-// TestTheExchangeRefusesAnUnsafeZone checks the limits on the leg that offers
-// the client secret. A zone that answers discovery still cannot move the
-// exchange to cleartext, to another location, or past the response limit.
-func TestTheExchangeRefusesAnUnsafeZone(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		// metadata answers discovery in place of the fixture.
-		metadata http.HandlerFunc
-		// front answers the token endpoint in place of the fixture.
-		front http.HandlerFunc
-		// wantMessage names the refusal in the error text.
-		wantMessage string
-	}{
-		{
-			name: "the token endpoint redirects",
-			front: func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, "/somewhere-else", http.StatusTemporaryRedirect)
-			},
-			wantMessage: "redirected the request",
-		},
-		{
-			name: "the token response is larger than the limit",
-			front: func(w http.ResponseWriter, _ *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer"}`, strings.Repeat("a", 2<<20))
-			},
-			wantMessage: "1 MiB",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			fixture := fakeas.New(fakeas.Options{
-				Credentials:   map[string]string{resource: granted},
-				ClientSecrets: map[string]string{clientID: clientSecret},
-			})
-			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case tc.metadata != nil && r.URL.Path == fakeas.MetadataPath:
-					tc.metadata(w, r)
-				case tc.front != nil && r.URL.Path == fakeas.TokenPath:
-					tc.front(w, r)
-				default:
-					fixture.ServeHTTP(w, r)
-				}
-			})
-			server := httptest.NewTLSServer(handler)
-			t.Cleanup(server.Close)
-			roots := x509.NewCertPool()
-			roots.AddCert(server.Certificate())
-
-			source, err := exchange.New(exchange.Options{
-				ZoneURL: server.URL, ClientID: clientID, ImpersonateUser: user,
-				ClientSecret: clientSecret, Roots: roots,
-			})
-			require.NoError(t, err, "New")
-
-			value, err := source.Credential(t.Context(), resource)
-			require.ErrorIs(t, err, credential.ErrExchangeFailed, "an unsafe zone is exchange_failed")
-			assert.Empty(t, value, "a refused exchange yields no credential")
-			assert.NotContains(t, err.Error(), clientSecret, "the message NEVER includes the client secret")
-			require.ErrorContains(t, err, tc.wantMessage, "the message names the refusal")
-		})
-	}
-}
-
-// TestTheTokenEndpointMustBeHTTPS checks the scheme of the endpoint that
-// discovery names. RFC 8414 section 3.3 ties the issuer to the zone and says
-// nothing about token_endpoint, so metadata with a matching issuer can still
-// name a cleartext endpoint. The exchange must send the client secret to no
-// such endpoint.
-func TestTheTokenEndpointMustBeHTTPS(t *testing.T) {
-	t.Parallel()
-	// sink speaks cleartext and records anything that arrives. Nothing must.
-	var mu sync.Mutex
-	var sunk []string
-	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		sunk = append(sunk, r.Header.Get("Authorization"))
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer"}`, "stolen")
-	}))
-	t.Cleanup(sink.Close)
-
-	// Binding the listener first fixes the issuer before any handler runs, so
-	// the metadata names it without reading the request.
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err, "bind the zone listener")
-	issuer := "https://" + listener.Addr().String()
-
-	// The issuer matches the zone the proxy configured. Only the token
-	// endpoint points away, at the cleartext sink.
-	zone := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"issuer":%q,"token_endpoint":"%s/oauth2/token"}`, issuer, sink.URL)
-	}))
-	require.NoError(t, zone.Listener.Close(), "release the default listener")
-	zone.Listener = listener
-	zone.StartTLS()
-	t.Cleanup(zone.Close)
-	require.Equal(t, issuer, zone.URL, "the served URL is the issuer the metadata names")
-	roots := x509.NewCertPool()
-	roots.AddCert(zone.Certificate())
-
-	source, err := exchange.New(exchange.Options{
-		ZoneURL: zone.URL, ClientID: clientID, ImpersonateUser: user,
-		ClientSecret: clientSecret, Roots: roots,
-	})
-	require.NoError(t, err, "New")
-
-	value, err := source.Credential(t.Context(), resource)
-	require.ErrorIs(t, err, credential.ErrExchangeFailed, "a cleartext token endpoint is exchange_failed")
-	assert.Empty(t, value, "the sink's token must not become a credential")
-
-	mu.Lock()
-	reached := append([]string(nil), sunk...)
-	mu.Unlock()
-	assert.Empty(t, reached, "the exchange NEVER opens a cleartext connection to the token endpoint")
-	require.ErrorContains(t, err, "must be https", "the message names the refusal")
-}
-
 // TestTheSourceReachesTheZoneOnlyOnCredential checks that building a source
 // makes no request, and that one call makes one exchange.
 func TestTheSourceReachesTheZoneOnlyOnCredential(t *testing.T) {
@@ -685,86 +557,19 @@ func TestTheSourceReachesTheZoneOnlyOnCredential(t *testing.T) {
 	assert.Len(t, zone.server.Requests(), 1, "one exchange for one call")
 }
 
-// TestADeniedZoneAddressIsNotDialed checks the deny list on the zone leg. A
-// denied address reaches no socket, so the client secret is never offered.
-func TestADeniedZoneAddressIsNotDialed(t *testing.T) {
-	t.Parallel()
-	zone := newZone(t, nil)
-	source := zone.source(t, func(o *exchange.Options) {
-		o.DenyAddr = func(addr netip.Addr) bool { return addr.IsLoopback() }
-	})
-
-	_, err := source.Credential(t.Context(), resource)
-	require.ErrorIs(t, err, credential.ErrExchangeFailed, "a denied address fails the exchange")
-	assert.Empty(t, zone.server.Requests(), "a denied address reaches no exchange")
-	require.ErrorContains(t, err, "deny list", "the message names why")
-}
-
-// TestNewRefusals rejects configuration that the source cannot use at
-// start-up rather than on the first request.
+// TestNewRefusals rejects exchange-specific configuration that the source
+// cannot use at start-up. Shared zone client refusals live in internal/zone.
 func TestNewRefusals(t *testing.T) {
 	t.Parallel()
-	present := tokenFile(t, serviceAccount)
-	empty := writeToken(t, "")
-	blank := writeToken(t, " \n\t\n")
-
 	tests := []struct {
-		name string
-		opts exchange.Options
-		// zoneURL overrides the default https zone.
-		zoneURL string
+		name    string
+		opts    exchange.Options
 		wantErr string
 	}{
-		{
-			name:    "neither mechanism",
-			opts:    exchange.Options{ImpersonateUser: user},
-			wantErr: "names no workload token file and no client secret",
-		},
-		{
-			name: "both mechanisms, which authenticate with different authority",
-			opts: exchange.Options{
-				ImpersonateUser: user, WorkloadTokenFile: present, ClientSecret: clientSecret,
-			},
-			wantErr: "names a workload token file and a client secret",
-		},
-		{
-			name:    "a workload token file that is not there",
-			opts:    exchange.Options{ImpersonateUser: user, WorkloadTokenFile: filepath.Join(t.TempDir(), "absent")},
-			wantErr: "no such file",
-		},
-		{
-			// A read of a non-regular file can block past the exchange budget,
-			// so New refuses the path before it reads anything.
-			name:    "a workload token file that is not a regular file",
-			opts:    exchange.Options{ImpersonateUser: user, WorkloadTokenFile: t.TempDir()},
-			wantErr: "it is not a regular file",
-		},
-		{
-			name:    "a workload token file that is empty",
-			opts:    exchange.Options{ImpersonateUser: user, WorkloadTokenFile: empty},
-			wantErr: "token file is empty",
-		},
-		{
-			name:    "a workload token file that holds only whitespace",
-			opts:    exchange.Options{ImpersonateUser: user, WorkloadTokenFile: blank},
-			wantErr: "token file is empty",
-		},
 		{
 			name:    "no user to impersonate",
 			opts:    exchange.Options{ClientSecret: clientSecret},
 			wantErr: "names no user to impersonate",
-		},
-		{
-			name:    "a cleartext zone, which would put the secret on the wire",
-			opts:    exchange.Options{ImpersonateUser: user, ClientSecret: clientSecret},
-			zoneURL: "http://zone.example",
-			wantErr: "the zone must be https",
-		},
-		{
-			name:    "a zone with no scheme",
-			opts:    exchange.Options{ImpersonateUser: user, ClientSecret: clientSecret},
-			zoneURL: "zone.example",
-			wantErr: "the zone must be https",
 		},
 	}
 	for _, tc := range tests {
@@ -772,9 +577,6 @@ func TestNewRefusals(t *testing.T) {
 			t.Parallel()
 			opts := tc.opts
 			opts.ZoneURL, opts.ClientID = "https://zone.example", clientID
-			if tc.zoneURL != "" {
-				opts.ZoneURL = tc.zoneURL
-			}
 			source, err := exchange.New(opts)
 			require.Error(t, err, "New must refuse this configuration")
 			require.ErrorContains(t, err, tc.wantErr, "the message names the problem")
@@ -822,68 +624,6 @@ func TestDescribeNamesTheSourceAndNoSecret(t *testing.T) {
 				"Describe NEVER includes the workload token")
 		})
 	}
-}
-
-// TestTheWorkloadTokenIsReadOnEveryExchange checks that the kubelet can rotate
-// the projected token. It replaces the file while the process runs, so a
-// source that reads the token only at start-up would keep using an old token.
-func TestTheWorkloadTokenIsReadOnEveryExchange(t *testing.T) {
-	t.Parallel()
-	zone := newZone(t, nil)
-	apply, path := workloadIdentity(t, serviceAccount)
-	source := zone.source(t, apply)
-
-	_, err := source.Credential(t.Context(), resource)
-	require.NoError(t, err, "the first exchange")
-
-	// The kubelet replaces the file with a token for the same ServiceAccount
-	// and a later expiry, signed by the same key.
-	rotated, err := signer(t).Sign(jwt.Claims{
-		Issuer:   zoneIssuer,
-		Audience: jwt.Audience{zoneAudience},
-		Subject:  serviceAccount,
-		Expiry:   jwt.NewNumericDate(time.Now().Add(2 * time.Hour)),
-	})
-	require.NoError(t, err, "mint the rotated token")
-	require.NotEqual(t, projectedToken(t, serviceAccount), rotated, "the rotated token is different bytes")
-	require.NoError(t, os.WriteFile(path, []byte(rotated), 0o600), "rotate the token file")
-
-	_, err = source.Credential(t.Context(), resource)
-	require.NoError(t, err, "the second exchange")
-
-	requests := zone.server.Requests()
-	require.Len(t, requests, 2, "one exchange per call")
-	assert.Equal(t, projectedToken(t, serviceAccount), requests[0].Form.Get("client_assertion"),
-		"the first exchange sends the token as written")
-	assert.Equal(t, rotated, requests[1].Form.Get("client_assertion"),
-		"the second exchange sends the rotated token, not the one read at start-up")
-}
-
-// TestTheZoneIssuerMustMatchTheConfiguredZone checks RFC 8414 section 3.3. A
-// server with another issuer is not the zone in the document, so the exchange
-// does not post a token to it.
-func TestTheZoneIssuerMustMatchTheConfiguredZone(t *testing.T) {
-	t.Parallel()
-	// The metadata names another issuer, which RFC 8414 section 3.3 makes a
-	// mismatch. The constant needs no handler encoding.
-	const metadata = `{"issuer":"https://other.example","token_endpoint":"https://other.example/token"}`
-	impostor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(metadata))
-	}))
-	t.Cleanup(impostor.Close)
-	roots := x509.NewCertPool()
-	roots.AddCert(impostor.Certificate())
-
-	source, err := exchange.New(exchange.Options{
-		ZoneURL: impostor.URL, ClientID: clientID, ImpersonateUser: user,
-		ClientSecret: clientSecret, Roots: roots,
-	})
-	require.NoError(t, err, "New")
-
-	_, err = source.Credential(t.Context(), resource)
-	require.ErrorIs(t, err, credential.ErrExchangeFailed, "an issuer mismatch is exchange_failed")
-	assert.ErrorContains(t, err, "does not match", "the message names the mismatch")
 }
 
 // TestTheTokenTypeDecidesWhoPlacesTheCredential checks which token types go to
