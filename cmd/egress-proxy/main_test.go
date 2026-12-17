@@ -667,9 +667,10 @@ func probeAdmin(ctx context.Context, t *testing.T, socket, route string) (int, s
 	return resp.StatusCode, string(body), nil
 }
 
-// TestDeviceDelegationStopsTheStart checks that a valid device-mode document
-// fails to build a credential source, so the process refuses to start with it.
-func TestDeviceDelegationStopsTheStart(t *testing.T) {
+// TestDeviceCodeRefusedAtStart checks that the process refuses to start in
+// device_code mode. config.Load accepts the document, and credentialSource
+// refuses it because it has no device_code source.
+func TestDeviceCodeRefusedAtStart(t *testing.T) {
 	t.Parallel()
 	document := filepath.Join("..", "..", "internal", "config", "testdata", "compat", "device-delegation.yaml")
 	cfg, err := config.Load(document, config.Overrides{})
