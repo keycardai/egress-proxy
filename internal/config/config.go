@@ -154,8 +154,7 @@ const (
 	// SourceExchange mints a credential for each request with a token exchange
 	// against identity.zone_url.
 	SourceExchange CredentialSourceKind = "exchange"
-	// SourceDeviceCode refreshes a grant that the owner approves through a
-	// device authorization against identity.zone_url.
+	// SourceDeviceCode selects device_code delegation against identity.zone_url.
 	SourceDeviceCode CredentialSourceKind = "device_code"
 )
 
@@ -166,8 +165,7 @@ const (
 	// DelegationImpersonation runs an RFC 8693 token exchange for
 	// identity.impersonate.user.
 	DelegationImpersonation DelegationMode = "impersonation"
-	// DelegationDeviceCode refreshes a grant approved through an RFC 8628
-	// device authorization.
+	// DelegationDeviceCode selects RFC 8628 device authorization delegation.
 	DelegationDeviceCode DelegationMode = "device_code"
 )
 
@@ -229,15 +227,12 @@ type Impersonate struct {
 	User string `json:"user"`
 }
 
-// DeviceCode holds the options for device_code delegation. The proxy runs a
-// device authorization with its client authentication, and the owner approves
-// it.
+// DeviceCode holds the options for device_code delegation.
 //
 // NEVER give a DeviceCode field a flag or a variable. The document sets the
 // mode.
 type DeviceCode struct {
-	// ApprovalURL is the page a pending answer sends the owner to. Empty
-	// means the verification page that the zone names.
+	// ApprovalURL is an optional https page for the owner.
 	ApprovalURL string `json:"approval_url"`
 }
 
@@ -390,6 +385,7 @@ type endpointURL struct {
 
 // The reasons an endpoint URL is refused before its parts are checked.
 var (
+	errEndpointNotURL   = errors.New("is not a URL")
 	errEndpointNotHTTPS = errors.New("must be an absolute http or https URL")
 	errEndpointExtras   = errors.New("must not hold userinfo, a query or a fragment")
 	errEndpointPort     = errors.New("must name a port between 1 and 65535")
@@ -402,7 +398,7 @@ func parseEndpointURL(raw string) (endpointURL, error) {
 	raw = strings.TrimSpace(raw)
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return endpointURL{}, fmt.Errorf("is not a URL: %w", err)
+		return endpointURL{}, errEndpointNotURL
 	}
 	if err = endpointURLShape(parsed); err != nil {
 		return endpointURL{}, err
@@ -617,7 +613,9 @@ func Parse(data []byte, overrides Overrides) (*Config, error) {
 	if decErr := decoder.Decode(&doc); decErr != nil {
 		return nil, fmt.Errorf("%w: %w", errInvalid, decErr)
 	}
-	recordIdentityKeys(jsonText, doc.Identity)
+	if err = recordIdentityKeys(jsonText, doc.Identity); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalid, err)
+	}
 	cfg := &Config{Document: doc, Digest: "sha256:" + hex.EncodeToString(sum[:])}
 	cfg.applyOverrides(overrides)
 	cfg.applyDefaults()
@@ -1066,15 +1064,15 @@ func (id *Identity) validate(found *problems) {
 // recordIdentityKeys records which delegation keys the raw JSON document wrote
 // under identity, including keys whose YAML value was null. Matching uses
 // strings.EqualFold to match encoding/json's case-insensitive field lookup.
-func recordIdentityKeys(jsonText []byte, identity *Identity) {
+func recordIdentityKeys(jsonText []byte, identity *Identity) error {
 	if identity == nil {
-		return
+		return nil
 	}
 	var root struct {
 		Identity map[string]json.RawMessage `json:"identity"`
 	}
 	if err := json.Unmarshal(jsonText, &root); err != nil {
-		return
+		return fmt.Errorf("inspect identity keys: %w", err)
 	}
 	for key := range root.Identity {
 		switch {
@@ -1086,6 +1084,7 @@ func recordIdentityKeys(jsonText []byte, identity *Identity) {
 			identity.deviceCodeSet = true
 		}
 	}
+	return nil
 }
 
 // defaultIdentityDelegation sets DelegationImpersonation when the document
@@ -1226,7 +1225,7 @@ func (id *Identity) validateClientAuth(found *problems) {
 func (e Endpoint) validate(i int, found *problems) {
 	parsed, err := parseEndpointURL(e.URL)
 	if err != nil {
-		found.addf("endpoints[%d]: url %q %v", i, e.URL, err)
+		found.addf("endpoints[%d].url %v", i, err)
 		return
 	}
 	// The proxy forwards nothing cleartext, so a credential on an http

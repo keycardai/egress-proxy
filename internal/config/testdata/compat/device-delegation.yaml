@@ -1,6 +1,4 @@
-# A document that selects device delegation. The proxy runs a device
-# authorization with its workload token, the owner approves it, and a pending
-# answer names approval_url.
+# A document that selects device_code delegation with an optional approval_url.
 version: 1
 sandbox:
   id: "sbx-device-delegation"

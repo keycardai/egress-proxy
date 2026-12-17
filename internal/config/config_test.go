@@ -1504,6 +1504,38 @@ func TestEveryEarlierExampleStillParses(t *testing.T) {
 	}
 }
 
+// TestParseOmitsEndpointURLFromProblems pins that endpoint URL parse and shape
+// errors name endpoints[i].url without echoing the URL or any embedded
+// credentials.
+func TestParseOmitsEndpointURLFromProblems(t *testing.T) {
+	t.Parallel()
+	const header = "version: 1\nsandbox:\n  id: sbx-1\nendpoints:\n  - url: "
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{
+			name: "url with userinfo password",
+			doc:  header + "https://u:hunter2@pypi.org/x\n",
+			want: "endpoints[0].url must not hold userinfo, a query or a fragment",
+		},
+		{
+			name: "malformed url with userinfo password",
+			doc:  header + "https://u:hunter2@pypi.org/a%zz\n",
+			want: "endpoints[0].url is not a URL",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Parse([]byte(tc.doc), config.Overrides{})
+			require.EqualError(t, err, "invalid configuration:\n  "+tc.want, "Parse:\n%s", tc.doc)
+			assert.NotContains(t, err.Error(), "hunter2", "error must not echo credentials")
+		})
+	}
+}
+
 // TestAnImpersonateDocumentKeepsItsConfigDigest pins config.digest for a
 // compat document that selects impersonation, so changes to Identity do not
 // shift the digest of existing impersonation documents.

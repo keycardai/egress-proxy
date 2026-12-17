@@ -144,8 +144,10 @@ on the zone's host would let the workload run a device authorization of its
 own through the proxy. In `impersonation` mode the proxy accepts such an
 endpoint.
 
-`config.digest` covers `delegation` and `device_code.approval_url`, so two
-sidecars that differ in either never share it.
+`config.digest` covers the effective delegation mode and
+`device_code.approval_url`, so two sidecars that differ in either never share
+it. An explicit `delegation: impersonation` and an absent `delegation` share
+the same effective mode and the same digest.
 
 A client secret uses `client_secret_basic` and names no ServiceAccount. A zone
 that accepts the secret permits impersonation based on that secret alone. Bind
