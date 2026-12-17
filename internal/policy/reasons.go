@@ -72,6 +72,13 @@ const (
 	// Discovery failed, the zone was unreachable, the exchange exceeded its
 	// budget, or the zone returned an error that is not a policy refusal.
 	ReasonExchangeFailed Reason = "exchange_failed"
+	// ReasonDelegationPending means that the owner has not approved the
+	// device authorization yet. A retry succeeds once the owner approves.
+	ReasonDelegationPending Reason = "delegation_pending"
+	// ReasonDelegationMissing means that the owner refused the device
+	// authorization, or the grant was revoked. A retry returns the same
+	// answer until an operator starts another authorization.
+	ReasonDelegationMissing Reason = "delegation_missing"
 	// ReasonUpstreamFailed means an allowed request produced no response
 	// from the upstream.
 	ReasonUpstreamFailed Reason = "upstream_failed"

@@ -1,0 +1,240 @@
+# The built binary runs device delegation. The owner approves a device
+# authorization at the zone, and until then the proxy answers 511 inside the
+# tunnel. The grant lives in the process alone, so a restart needs a new
+# approval. A refusal by the owner and a revocation both end in 403.
+#
+# The zone serves 127.0.0.1 and the upstream serves localhost, because the
+# proxy refuses a document with an endpoint on the zone's host.
+
+[!exec:curl] skip 'curl is not installed'
+
+upstream upstream
+fakeas -device zone
+freeport PROXY_PORT
+shortdir ADMIN_DIR
+chmod 0777 $ADMIN_DIR
+satoken token system:serviceaccount:agents:gate
+
+expand config.yaml
+
+env EGRESS_PROXY_CONFIG=config.yaml
+env EGRESS_PROXY_SANDBOX_ID=acceptance
+env EGRESS_PROXY_CONNECT=127.0.0.1:$PROXY_PORT
+env EGRESS_PROXY_ADMIN=$ADMIN_DIR/admin.sock
+env EGRESS_PROXY_CA_OUT_DIR=$WORK/shared-ca
+env EGRESS_PROXY_UPSTREAM_CA_FILES=$WORK/upstream/ca.crt,$WORK/zone/ca.crt
+env EGRESS_PROXY_WORKLOAD_TOKEN_FILE=$WORK/token
+exec egress-proxy &proxy&
+waitfile shared-ca/ca.crt
+waitport 127.0.0.1:$PROXY_PORT
+
+env HTTPS_PROXY=http://127.0.0.1:$PROXY_PORT
+
+# Readiness does not wait for the owner. The admin socket names the zone, the
+# client, the mode and the state, and the proxy has asked the zone for nothing.
+exec egress-proxy probe readyz
+stdout '^ok$'
+exec egress-proxy probe info
+stdout '"credential_source": "a Keycard device delegation at https://127.0.0.1:'
+stdout '"zone": "https://127.0.0.1:'
+stdout '"client": "acceptance-app-credential"'
+stdout '"mode": "device"'
+stdout '"state": "unauthorized"'
+exec egress-proxy delegation status
+stdout '"state": "unauthorized"'
+! grep . zone/requests.log
+
+# A request outside the endpoint list is refused without a word to the zone,
+# so a peer on the listener reaches the grant only through a declared
+# endpoint.
+exec curl -sS --cacert shared-ca/ca.crt -D undeclared.headers -o undeclared.body https://localhost:$UPSTREAM_PORT/other
+grep '^HTTP/1.1 403 ' undeclared.headers
+grep '(?i)^x-keycard-deny-reason: no_matching_endpoint' undeclared.headers
+! grep . zone/requests.log
+
+# The first request gets the 511 and starts one device authorization. The
+# CONNECT answer stays a 200.
+exec curl -sS --cacert shared-ca/ca.crt -D first.headers -o first.body -H 'Authorization: Bearer placeholder' https://localhost:$UPSTREAM_PORT/granted/repos
+grep '^HTTP/1.1 200 ' first.headers
+grep '^HTTP/1.1 511 ' first.headers
+grep '(?i)^x-keycard-deny-reason: delegation_pending' first.headers
+grep '(?i)^retry-after: 1\s*$' first.headers
+grep '(?i)^cache-control: no-store' first.headers
+grep '(?i)^content-type: application/problem\+json' first.headers
+grep '"type":"https://keycard.ai/problems/egress-proxy/delegation-pending"' first.body
+grep '"status":511,"error":"authorization_pending"' first.body
+grep '"verification_uri":"https://127.0.0.1:'$ZONE_PORT'/device","expires_at":"' first.body
+grep -count=1 'device path=/oauth2/device_authorization ' zone/requests.log
+
+# A second request while the proxy polls gets the same answer and starts no
+# other authorization.
+exec curl -sS --cacert shared-ca/ca.crt -D second.headers -o second.body https://localhost:$UPSTREAM_PORT/granted/repos
+grep '^HTTP/1.1 511 ' second.headers
+grep '(?i)^x-keycard-deny-reason: delegation_pending' second.headers
+grep -count=1 'device path=/oauth2/device_authorization ' zone/requests.log
+! grep '^request ' upstream/requests.log
+
+# The operator reads the user code on the admin socket. The 511 holds neither
+# the code nor a link that includes it.
+exec egress-proxy delegation status
+stdout '"state": "pending"'
+stdout '"user_code": "[A-Z0-9]{4}-[A-Z0-9]{4}"'
+stdout '"verification_uri_complete": "https://127.0.0.1:\d+/device\?user_code='
+cp stdout status.json
+
+# A pending authorization is not a state that starts another.
+! exec egress-proxy delegation authorize
+stderr 'delegation: authorize on .* answered 409'
+
+owner approve zone status.json
+grep $USER_CODE status.json
+! grep $USER_CODE first.body
+! grep $USER_CODE second.body
+! grep 'user_code|verification_uri_complete' first.body
+! grep 'user_code|verification_uri_complete' second.body
+
+# After the approval a request goes upstream with a token the zone issued for
+# the endpoint's resource. Every token of this zone starts with the same JWT
+# header.
+waitstate $ADMIN_DIR/admin.sock authorized
+exec curl -sS --cacert shared-ca/ca.crt -H 'Authorization: Bearer placeholder' https://localhost:$UPSTREAM_PORT/granted/repos
+stdout '^hello from upstream /granted/repos$'
+grep 'request GET /granted/repos host=localhost:\d+ authorization="Bearer eyJhbGciOiJub25lIiwidHlwIjoiYXQrand0In0\.' upstream/requests.log
+grep 'device path=/oauth2/token grant=refresh_token client=acceptance-app-credential resource=https://localhost:\d+/granted/ user_code='$USER_CODE' error=""' zone/requests.log
+exec egress-proxy delegation status
+stdout '"state": "authorized"'
+! stdout 'user_code'
+
+# Revoke tells the zone and drops the grant. A second revoke answers the same.
+exec egress-proxy delegation revoke
+stdout '"state": "revoked"'
+exec egress-proxy delegation revoke
+stdout '"state": "revoked"'
+grep -count=1 'device path=/oauth2/revoke ' zone/requests.log
+
+# A request after the revocation is refused, and it starts no authorization.
+exec curl -sS --cacert shared-ca/ca.crt -D revoked.headers -o revoked.body https://localhost:$UPSTREAM_PORT/granted/repos
+grep '^HTTP/1.1 403 ' revoked.headers
+grep '(?i)^x-keycard-deny-reason: delegation_missing' revoked.headers
+grep -count=1 'device path=/oauth2/device_authorization ' zone/requests.log
+grep -count=1 '^request ' upstream/requests.log
+
+sigterm
+wait proxy
+
+# The start-up announcement names the zone, the client, the mode and the state.
+stderr '"msg":"delegation","delegation":\{"client":"acceptance-app-credential","mode":"device","state":"unauthorized","zone":"https://127.0.0.1:\d+"\}'
+
+# The records name each reason. No record and no log line holds a token, the
+# user code or the workload token.
+audit stdout scope=request request.path=/granted/repos decision.verdict=deny decision.reason=delegation_pending decision.endpoint=localhost:$UPSTREAM_PORT/granted/
+audit stdout scope=request request.path=/granted/repos decision.reason=endpoint_allowed outcome.status=200
+audit stdout scope=request request.path=/granted/repos decision.verdict=deny decision.reason=delegation_missing decision.endpoint=localhost:$UPSTREAM_PORT/granted/
+! stdout 'eyJhbGciOiJub25lIiwidHlwIjoiYXQrand0In0'
+! stderr 'eyJhbGciOiJub25lIiwidHlwIjoiYXQrand0In0'
+! stdout $USER_CODE
+! stderr $USER_CODE
+! stdout $SA_TOKEN
+! stderr $SA_TOKEN
+! stdout 'rt-[A-Z2-7]{26}'
+! stderr 'rt-[A-Z2-7]{26}'
+
+# A restart holds no grant. The first request needs a new approval.
+freeport SECOND_PROXY_PORT
+shortdir SECOND_ADMIN_DIR
+chmod 0777 $SECOND_ADMIN_DIR
+env EGRESS_PROXY_CONNECT=127.0.0.1:$SECOND_PROXY_PORT
+env EGRESS_PROXY_ADMIN=$SECOND_ADMIN_DIR/admin.sock
+env EGRESS_PROXY_CA_OUT_DIR=$WORK/second-ca
+exec egress-proxy &second&
+waitfile second-ca/ca.crt
+waitport 127.0.0.1:$SECOND_PROXY_PORT
+
+env HTTPS_PROXY=http://127.0.0.1:$SECOND_PROXY_PORT
+exec curl -sS --cacert second-ca/ca.crt -D restart.headers -o restart.body https://localhost:$UPSTREAM_PORT/granted/repos
+grep '^HTTP/1.1 511 ' restart.headers
+grep '(?i)^x-keycard-deny-reason: delegation_pending' restart.headers
+grep -count=2 'device path=/oauth2/device_authorization ' zone/requests.log
+
+# The owner refuses. The request is refused from then on, and a retry does
+# not ask the owner again.
+exec egress-proxy delegation status
+cp stdout refused.json
+owner deny zone refused.json
+waitstate $SECOND_ADMIN_DIR/admin.sock denied
+exec curl -sS --cacert second-ca/ca.crt -D refused.headers -o refused.body https://localhost:$UPSTREAM_PORT/granted/repos
+grep '^HTTP/1.1 403 ' refused.headers
+grep '(?i)^x-keycard-deny-reason: delegation_missing' refused.headers
+grep -count=2 'device path=/oauth2/device_authorization ' zone/requests.log
+grep -count=1 '^request ' upstream/requests.log
+
+# Only the admin socket starts another authorization after a refusal.
+exec egress-proxy delegation authorize
+stdout '"state": "pending"'
+grep -count=3 'device path=/oauth2/device_authorization ' zone/requests.log
+
+sigterm
+wait second
+audit stdout scope=request request.path=/granted/repos decision.verdict=deny decision.reason=delegation_pending
+audit stdout scope=request request.path=/granted/repos decision.verdict=deny decision.reason=delegation_missing
+! audit stdout decision.reason=endpoint_allowed scope=request
+! stdout 'eyJhbGciOiJub25lIiwidHlwIjoiYXQrand0In0'
+! stderr 'eyJhbGciOiJub25lIiwidHlwIjoiYXQrand0In0'
+! stdout $USER_CODE
+! stderr $USER_CODE
+! stdout $SA_TOKEN
+! stderr $SA_TOKEN
+! stdout 'rt-[A-Z2-7]{26}'
+! stderr 'rt-[A-Z2-7]{26}'
+
+# Impersonate mode has no delegation to report or to change.
+freeport THIRD_PROXY_PORT
+shortdir THIRD_ADMIN_DIR
+chmod 0777 $THIRD_ADMIN_DIR
+expand impersonate.yaml
+env EGRESS_PROXY_CONFIG=impersonate.yaml
+env EGRESS_PROXY_CONNECT=127.0.0.1:$THIRD_PROXY_PORT
+env EGRESS_PROXY_ADMIN=$THIRD_ADMIN_DIR/admin.sock
+env EGRESS_PROXY_CA_OUT_DIR=$WORK/third-ca
+exec egress-proxy &third&
+waitfile third-ca/ca.crt
+waitport 127.0.0.1:$THIRD_PROXY_PORT
+! exec egress-proxy delegation status
+stderr 'delegation: status on .* answered 404'
+! exec egress-proxy delegation authorize
+stderr 'delegation: authorize on .* answered 404'
+! exec egress-proxy delegation revoke
+stderr 'delegation: revoke on .* answered 404'
+exec egress-proxy probe info
+stdout '"mode": "impersonate"'
+! stdout '"state"'
+sigterm
+wait third
+
+-- config.yaml --
+version: 1
+identity:
+  zone_url: "https://127.0.0.1:$ZONE_PORT"
+  client_id: "$ZONE_CLIENT_ID"
+  workload_token_file: "/replaced/by/the/environment"
+  delegation: device_code
+policy:
+  deny_list_exceptions: ["127.0.0.0/8", "::1/128"]
+endpoints:
+  - url: https://localhost:$UPSTREAM_PORT/granted/
+    credential:
+      placement: {kind: header, name: Authorization, template: "Bearer {credential}"}
+-- impersonate.yaml --
+version: 1
+identity:
+  zone_url: "https://127.0.0.1:$ZONE_PORT"
+  client_id: "$ZONE_CLIENT_ID"
+  workload_token_file: "/replaced/by/the/environment"
+  impersonate:
+    user: "gate"
+policy:
+  deny_list_exceptions: ["127.0.0.0/8", "::1/128"]
+endpoints:
+  - url: https://localhost:$UPSTREAM_PORT/granted/
+    credential:
+      placement: {kind: header, name: Authorization, template: "Bearer {credential}"}

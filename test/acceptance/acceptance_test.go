@@ -89,6 +89,8 @@ func TestAcceptance(t *testing.T) {
 			"upstream":     cmdUpstream,
 			"gitserver":    cmdGitServer,
 			"fakeas":       cmdFakeAS,
+			"owner":        cmdOwner,
+			"waitstate":    cmdWaitState,
 			"satoken":      cmdSAToken,
 			"expand":       cmdExpand,
 			"freeport":     cmdFreePort,
@@ -250,7 +252,11 @@ var zoneForger = sync.OnceValues(func() (*fakeas.Signer, error) {
 
 // cmdFakeAS starts a fake Keycard zone over TLS in the test process:
 //
-//	fakeas DIR RESOURCE=CREDENTIAL[@TOKEN]...
+//	fakeas [-device] DIR RESOURCE=CREDENTIAL[@TOKEN]...
+//
+// With -device the zone serves 127.0.0.1 and not localhost, so an endpoint on
+// localhost is not on the zone's host, and it accepts a poll of a device code
+// every second.
 //
 // It grants each named resource the credential beside it and refuses other
 // resources with access_denied. TOKEN names a JSON file in the form of
@@ -262,8 +268,12 @@ var zoneForger = sync.OnceValues(func() (*fakeas.Signer, error) {
 // as $ZONE_PORT. It exports the known client as $ZONE_CLIENT_ID and
 // $ZONE_CLIENT_SECRET. It stops when the script ends.
 func cmdFakeAS(ts *testscript.TestScript, neg bool, args []string) {
-	if neg || len(args) < 2 {
-		ts.Fatalf("usage: fakeas DIR RESOURCE=CREDENTIAL...")
+	host, interval, least := "localhost", time.Duration(0), 2
+	if len(args) > 0 && args[0] == "-device" {
+		host, interval, least, args = "127.0.0.1", time.Second, 1, args[1:]
+	}
+	if neg || len(args) < least {
+		ts.Fatalf("usage: fakeas [-device] DIR RESOURCE=CREDENTIAL...")
 	}
 	dir := ts.MkAbs(args[0])
 	grants := make(map[string]string, len(args)-1)
@@ -283,7 +293,7 @@ func cmdFakeAS(ts *testscript.TestScript, neg bool, args []string) {
 	}
 	authority, err := ca.New(ca.Options{CommonName: "acceptance zone CA"})
 	ts.Check(err)
-	leaf, err := authority.Leaf("localhost")
+	leaf, err := authority.Leaf(host)
 	ts.Check(err)
 	_, err = authority.WriteCertificate(dir)
 	ts.Check(err)
@@ -298,6 +308,7 @@ func cmdFakeAS(ts *testscript.TestScript, neg bool, args []string) {
 		ClientSecrets:    map[string]string{zoneClientID: zoneClientSecret},
 		AssertionClients: []string{zoneClientID},
 		Assertions:       signer.Verifier(),
+		Interval:         interval,
 	})
 	server := httptest.NewUnstartedServer(fakeas.LogExchanges(zone, requests))
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{*leaf}, MinVersion: tls.VersionTLS12}

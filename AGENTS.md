@@ -181,7 +181,9 @@ than a refactor, and it changes `docs/security-model.md` with it.
   `acceptance_test.go` registers `upstream`, `fakeas`, `satoken`, `expand`,
   `freeport`, `shortdir`, `waitfile`, `waitgrep`, `waitport`, `sigterm`, and
   `audit`. The audit command matches dotted fields in the JSON stream, and
-  `-all` requires every record to match. `dockerlab`, `linuxbin`, and `tlscert`
+  `-all` requires every record to match. `owner` approves or refuses a device
+  authorization at the fake zone, and `waitstate` waits for a delegation
+  state on the admin socket. `dockerlab`, `linuxbin`, and `tlscert`
   build the Docker network, cross-compiled binaries, and an upstream
   certificate. `[docker]` skips a scenario when no Docker daemon answers.
 

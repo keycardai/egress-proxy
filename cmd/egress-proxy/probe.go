@@ -80,11 +80,26 @@ func runProbe(ctx context.Context, route, socket string, stdout io.Writer) error
 	if !slices.Contains(probeRoutes(), route) {
 		return fmt.Errorf("%w: %q is not a route: %s", errProbe, route, strings.Join(probeRoutes(), ", "))
 	}
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://admin/"+route, nil)
+	status, err := callAdmin(ctx, http.MethodGet, route, socket, probeTimeout, stdout)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errProbe, err)
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("%w: %s on %s answered %d", errProbe, route, socket, status)
+	}
+	return nil
+}
+
+// callAdmin sends one request to a route on the admin socket, writes the
+// body to stdout, and returns the status. It enforces timeout as the request deadline.
+func callAdmin(
+	ctx context.Context, method, route, socket string, timeout time.Duration, stdout io.Writer,
+) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, "http://admin/"+route, nil)
+	if err != nil {
+		return 0, fmt.Errorf("%s on %s: %w", route, socket, err)
 	}
 	client := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -93,16 +108,13 @@ func runProbe(ctx context.Context, route, socket string, stdout io.Writer) error
 	}}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %s on %s: %w", errProbe, route, socket, err)
+		return 0, fmt.Errorf("%s on %s: %w", route, socket, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBody))
 	if err != nil {
-		return fmt.Errorf("%w: %s on %s: %w", errProbe, route, socket, err)
+		return 0, fmt.Errorf("%s on %s: %w", route, socket, err)
 	}
 	fmt.Fprint(stdout, string(body))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: %s on %s answered %d", errProbe, route, socket, resp.StatusCode)
-	}
-	return nil
+	return resp.StatusCode, nil
 }
