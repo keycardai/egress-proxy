@@ -334,7 +334,8 @@ func grantResponse(value string) map[string]any {
 }
 
 // wholeSeconds rounds positive durations up to whole seconds so the integer
-// seconds advertised in RFC 8628 responses match the enforced duration.
+// seconds advertised in RFC 8628 responses match the enforced duration. A
+// duration of zero or less becomes fallback.
 func wholeSeconds(duration, fallback time.Duration) time.Duration {
 	if duration <= 0 {
 		return fallback
