@@ -8,8 +8,8 @@
 // substitute-user token, which is unsigned. NEVER deploy it outside a test
 // cluster.
 //
-// It writes one line per token request to standard output. The cluster tests
-// read that stream back as the zone's request log.
+// It writes one line per request to an OAuth endpoint to standard output. The
+// cluster tests read that stream back as the zone's request log.
 package main
 
 import (
