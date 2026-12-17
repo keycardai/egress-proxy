@@ -5,13 +5,16 @@ import (
 	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/keycardai/go-sdk/oauth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/keycardai/egress-proxy/internal/credential"
 	"github.com/keycardai/egress-proxy/test/fakeas"
 )
 
@@ -53,4 +56,150 @@ func TestSettleSavesRefreshTokenAfterRevoke(t *testing.T) {
 
 	require.NoError(t, source.Revoke(t.Context()))
 	assert.Equal(t, lateToken, revokedToken.Load(), "subsequent Revoke sends the late refresh token to the zone")
+}
+
+// TestRevokeWaitsForPollToSettle verifies that Revoke waits for an active poll
+// to finish settling before reading unrevokedToken, so a token parked by settle
+// is revoked by that same Revoke call.
+func TestRevokeWaitsForPollToSettle(t *testing.T) {
+	t.Parallel()
+	const clientID, clientSecret = "egress-proxy", "client-secret-value"
+	//nolint:gosec // G101: test fixture, not a credential
+	const lateToken = "racing-poll-refresh-token"
+
+	var revokedToken atomic.Value
+	zone := fakeas.New(fakeas.Options{
+		ClientSecrets: map[string]string{clientID: clientSecret},
+	})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fakeas.RevokePath && r.ParseForm() == nil {
+			revokedToken.Store(r.PostForm.Get("token"))
+		}
+		zone.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	source, err := New(Options{
+		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
+	})
+	require.NoError(t, err)
+
+	pollDone := make(chan struct{})
+	pollCancelled := make(chan struct{})
+	source.mu.Lock()
+	source.state = StatePending
+	source.stopPoll = func() { close(pollCancelled) }
+	source.pollDone = pollDone
+	source.mu.Unlock()
+
+	revokeDone := make(chan error, 1)
+	go func() { revokeDone <- source.Revoke(t.Context()) }()
+
+	select {
+	case <-pollCancelled:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Revoke did not cancel the active poll")
+	}
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	source.settle(cancelled, flow{generation: 0}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
+	close(pollDone)
+
+	select {
+	case revErr := <-revokeDone:
+		require.NoError(t, revErr)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Revoke did not finish after pollDone closed")
+	}
+	assert.Equal(t, lateToken, revokedToken.Load(), "first Revoke revokes the token parked by settle")
+}
+
+// TestConcurrentFailedStartSendsOneRequestAndRespectsContext verifies that
+// concurrent callers share a failing device authorization request without
+// sending duplicates, and that a waiter stops when its context is cancelled.
+func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
+	t.Parallel()
+	const (
+		callers      = 8
+		clientID     = "egress-proxy"
+		clientSecret = "client-secret-value"
+		resource     = "https://api.example.com"
+	)
+
+	deviceArrived := make(chan struct{})
+	releaseDevice := make(chan struct{})
+	var deviceCalls atomic.Int32
+	zone := fakeas.New(fakeas.Options{
+		ClientSecrets: map[string]string{clientID: clientSecret},
+	})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fakeas.DevicePath {
+			if deviceCalls.Add(1) == 1 {
+				close(deviceArrived)
+				<-releaseDevice
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		zone.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	source, err := New(Options{
+		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
+	})
+	require.NoError(t, err)
+	waiting := make(chan struct{}, callers)
+	source.onStartWait = func() { waiting <- struct{}{} }
+
+	errs := make([]error, callers)
+	var group sync.WaitGroup
+	group.Go(func() { _, errs[0] = source.Credential(t.Context(), resource) })
+	select {
+	case <-deviceArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "first device authorization did not reach the zone")
+	}
+
+	for i := 1; i < callers; i++ {
+		group.Go(func() { _, errs[i] = source.Credential(t.Context(), resource) })
+	}
+	for range callers - 1 {
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "waiter did not join the in-flight start")
+		}
+	}
+
+	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, wErr := source.Credential(waiterCtx, resource)
+		waiterDone <- wErr
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "cancellable waiter did not join the in-flight start")
+	}
+	cancelWaiter()
+	select {
+	case wErr := <-waiterDone:
+		require.ErrorIs(t, wErr, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "start waiter ignored context cancellation")
+	}
+
+	close(releaseDevice)
+	group.Wait()
+	for i, callErr := range errs {
+		require.ErrorIs(t, callErr, credential.ErrExchangeFailed, "caller %d", i)
+	}
+	assert.Equal(t, int32(1), deviceCalls.Load(), "only one device authorization request reached the zone")
 }

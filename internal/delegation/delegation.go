@@ -167,7 +167,8 @@ type Source struct {
 	onChange    func(State)
 	// flows sends each device authorization to Run. Only one waits at a time,
 	// so a send never blocks.
-	flows chan flow
+	flows       chan flow
+	onStartWait func()
 
 	// refreshing is a one-slot semaphore that serializes refreshes and Revoke,
 	// so a rotated refresh token replaces the previous one before the next
@@ -189,6 +190,8 @@ type Source struct {
 	// stopPoll stops the poll of auth. It is nil when Run has not picked the
 	// device authorization up.
 	stopPoll context.CancelFunc
+	// pollDone closes when the running poll goroutine finishes settling.
+	pollDone chan struct{}
 	// starting is the in-flight device authorization request, if any.
 	starting     *startCall
 	refreshToken string
@@ -332,6 +335,7 @@ func acquire(ctx context.Context, sem chan struct{}) error {
 // the token in a slot only Revoke reads and retries it on the next Revoke.
 func (s *Source) Revoke(ctx context.Context) error {
 	s.mu.Lock()
+	pollDone := s.pollDone
 	if s.state != StateRevoked {
 		if s.refreshToken != "" {
 			s.unrevokedToken = s.refreshToken
@@ -339,6 +343,14 @@ func (s *Source) Revoke(ctx context.Context) error {
 		s.leave(StateRevoked, "")
 	}
 	s.mu.Unlock()
+
+	if pollDone != nil {
+		select {
+		case <-pollDone:
+		case <-ctx.Done():
+			return fmt.Errorf("wait for poll to stop: %w", ctx.Err())
+		}
+	}
 
 	if err := acquire(ctx, s.refreshing); err != nil {
 		return fmt.Errorf("wait to revoke the grant: %w", err)
@@ -403,15 +415,26 @@ func (s *Source) Credential(ctx context.Context, resource string) (credential.Is
 func (s *Source) poll(ctx context.Context, next flow) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	done := make(chan struct{})
 	s.mu.Lock()
 	stale := s.generation != next.generation
 	if !stale {
 		s.stopPoll = cancel
+		s.pollDone = done
 	}
 	s.mu.Unlock()
 	if stale {
+		close(done)
 		return
 	}
+	defer func() {
+		s.mu.Lock()
+		if s.pollDone == done {
+			s.pollDone = nil
+		}
+		s.mu.Unlock()
+		close(done)
+	}()
 
 	var resume []oauth.WaitForTokenOption
 	for {
@@ -532,6 +555,9 @@ func (s *Source) start(ctx context.Context, lastErr string, from ...State) error
 		return err
 	}
 	if generation == 0 {
+		if s.onStartWait != nil {
+			s.onStartWait()
+		}
 		return waitStart(ctx, call)
 	}
 
@@ -588,6 +614,9 @@ func (s *Source) finishStart(
 		s.lastErr = reqErr.Error()
 		call.err = fmt.Errorf("request a device authorization: %w", reqErr)
 		return call.err
+	}
+	if lastErr == "" && s.state == StateUnauthorized {
+		lastErr = s.lastErr
 	}
 	s.auth = auth
 	s.pollInterval = pollIntervalOf(auth.Interval)
