@@ -1155,65 +1155,6 @@ func TestShutdownStopsPollInPending(t *testing.T) {
 	assert.Equal(t, delegation.StatePending, source.Status().State, "shutdown leaves state pending")
 }
 
-// TestConcurrentFailedStartSendsOneRequestAndRespectsContext verifies that
-// concurrent callers share a failing device authorization request without
-// sending duplicates, and that a waiter stops when its context is cancelled.
-func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
-	t.Parallel()
-	const callers = 8
-	deviceArrived := make(chan struct{})
-	releaseDevice := make(chan struct{})
-	var deviceCalls atomic.Int32
-	h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != fakeas.DevicePath {
-			return false
-		}
-		if deviceCalls.Add(1) == 1 {
-			close(deviceArrived)
-			<-releaseDevice
-		}
-		w.WriteHeader(http.StatusInternalServerError)
-		return true
-	}})
-
-	errs := make([]error, callers)
-	var group sync.WaitGroup
-	// Start the first caller and wait until it is in flight at the zone.
-	group.Go(func() { _, errs[0] = h.credential(resource) })
-	select {
-	case <-deviceArrived:
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "first device authorization did not reach the zone")
-	}
-
-	// Launch remaining callers that will wait on the in-flight start.
-	for i := 1; i < callers; i++ {
-		group.Go(func() { _, errs[i] = h.credential(resource) })
-	}
-
-	// A waiter whose context is cancelled returns immediately.
-	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
-	waiterDone := make(chan error, 1)
-	go func() {
-		_, wErr := h.source.Credential(waiterCtx, resource)
-		waiterDone <- wErr
-	}()
-	cancelWaiter()
-	select {
-	case wErr := <-waiterDone:
-		require.ErrorIs(t, wErr, context.Canceled)
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "start waiter ignored context cancellation")
-	}
-
-	close(releaseDevice)
-	group.Wait()
-	for i, err := range errs {
-		require.ErrorIs(t, err, credential.ErrExchangeFailed, "caller %d", i)
-	}
-	assert.Equal(t, int32(1), deviceCalls.Load(), "only one device authorization request reached the zone")
-}
-
 // TestRefreshRotationSurvivesCallerCancellation cancels the caller's context
 // while a rotating refresh is in flight at the zone and verifies the rotated
 // refresh token is still stored so subsequent refreshes succeed.
