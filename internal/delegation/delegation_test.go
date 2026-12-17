@@ -1205,3 +1205,86 @@ func TestRefreshRotationSurvivesCallerCancellation(t *testing.T) {
 	assert.NotEmpty(t, issued.Value)
 	assert.Equal(t, delegation.StateAuthorized, h.source.Status().State)
 }
+
+// TestDiscoveryEndpointsMustBeHTTPS checks that a cleartext endpoint named by
+// discovery is never dialed for device authorization, token polling, or
+// revocation.
+func TestDiscoveryEndpointsMustBeHTTPS(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		override string
+		exercise func(t *testing.T, h *harness)
+	}{
+		{
+			name:     "device_authorization_endpoint",
+			override: "device_authorization_endpoint",
+			exercise: func(t *testing.T, h *harness) {
+				t.Helper()
+				_, err := h.credential(resource)
+				require.ErrorIs(t, err, credential.ErrExchangeFailed)
+				require.ErrorContains(t, err, "must be https")
+			},
+		},
+		{
+			name:     "token_endpoint",
+			override: "token_endpoint",
+			exercise: func(t *testing.T, h *harness) {
+				t.Helper()
+				h.pending()
+				h.clock.advance(interval)
+				h.polling()
+				assert.Contains(t, h.source.Status().Error, "must be https")
+			},
+		},
+		{
+			name:     "revocation_endpoint",
+			override: "revocation_endpoint",
+			exercise: func(t *testing.T, h *harness) {
+				t.Helper()
+				h.authorized()
+				err := h.source.Revoke(t.Context())
+				require.ErrorContains(t, err, "revoke the grant at the zone")
+				require.ErrorContains(t, err, "HTTPS")
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var dialed atomic.Bool
+			sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				dialed.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(sink.Close)
+
+			var zoneHandler *fakeas.Server
+			h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != fakeas.MetadataPath {
+					return false
+				}
+				rec := httptest.NewRecorder()
+				zoneHandler.ServeHTTP(rec, r)
+				var meta map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return true
+				}
+				meta[tc.override] = sink.URL + "/" + tc.override
+				w.Header().Set("Content-Type", "application/json")
+				encoded, err := json.Marshal(meta)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return true
+				}
+				_, _ = w.Write(encoded)
+				return true
+			}})
+			zoneHandler = h.zone
+
+			tc.exercise(t, h)
+			assert.False(t, dialed.Load(), "cleartext %s is NEVER dialed", tc.override)
+		})
+	}
+}
