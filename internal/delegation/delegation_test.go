@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,6 +111,7 @@ type setup struct {
 	// front answers a request in place of the fixture when it returns true.
 	front       func(w http.ResponseWriter, r *http.Request) bool
 	approvalURL string
+	timeout     time.Duration
 }
 
 func newHarness(t *testing.T, cfg setup) *harness {
@@ -135,7 +137,7 @@ func newHarness(t *testing.T, cfg setup) *harness {
 
 	source, err := delegation.New(delegation.Options{
 		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret,
-		ApprovalURL: cfg.approvalURL, Roots: roots, Clock: h.clock,
+		ApprovalURL: cfg.approvalURL, Timeout: cfg.timeout, Roots: roots, Clock: h.clock,
 		OnChange: func(state delegation.State) { h.changes <- state },
 	})
 	require.NoError(t, err, "New")
@@ -259,6 +261,7 @@ func TestStateTransitions(t *testing.T) {
 	tests := []struct {
 		name           string
 		zone           fakeas.Options
+		front          func(w http.ResponseWriter, r *http.Request) bool
 		act            func(h *harness)
 		want           delegation.State
 		err            error
@@ -310,6 +313,25 @@ func TestStateTransitions(t *testing.T) {
 			lastErr: "oauth error expired_token: the device code expired before the request was approved",
 		},
 		{
+			name: "pending to denied on a non-expiry poll error",
+			front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != fakeas.TokenPath {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"bad client"}`))
+				return true
+			},
+			act: func(h *harness) {
+				h.pending()
+				h.clock.advance(interval)
+				h.entered(delegation.StateDenied)
+			},
+			want: delegation.StateDenied, err: credential.ErrDelegationMissing, authorizations: 1,
+			lastErr: "oauth error invalid_client: bad client",
+		},
+		{
 			name: "pending to revoked on Revoke",
 			act: func(h *harness) {
 				h.pending()
@@ -338,6 +360,7 @@ func TestStateTransitions(t *testing.T) {
 				h.entered(delegation.StatePending)
 			},
 			want: delegation.StatePending, err: credential.ErrDelegationPending, authorizations: 2,
+			lastErr: "oauth error invalid_grant: this server refuses a refresh for https://other.example.com",
 		},
 		{
 			name: "authorized to revoked on Revoke",
@@ -352,7 +375,7 @@ func TestStateTransitions(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			h := newHarness(t, setup{zone: tc.zone})
+			h := newHarness(t, setup{zone: tc.zone, front: tc.front})
 			tc.act(h)
 			status := h.source.Status()
 			assert.Equal(t, tc.want, status.State, "state")
@@ -435,7 +458,11 @@ func TestRefreshErrorMapping(t *testing.T) {
 		},
 		{
 			name: "invalid_target", refusal: fakeas.Refusal{Code: "invalid_target"},
-			want: credential.ErrExchangeFailed, state: delegation.StateAuthorized,
+			want: credential.ErrExchangeDenied, state: delegation.StateAuthorized,
+		},
+		{
+			name: "insufficient_authorization", refusal: fakeas.Refusal{Code: "insufficient_authorization"},
+			want: credential.ErrExchangeDenied, state: delegation.StateAuthorized,
 		},
 		{
 			name: "server_error", refusal: fakeas.Refusal{Code: "server_error", Status: http.StatusInternalServerError},
@@ -643,19 +670,33 @@ func TestPendingNamesTheApprovalPage(t *testing.T) {
 	}
 }
 
-// TestThePollResumesAfterATransientFailure answers the first poll with a 503.
+// TestThePollResumesAfterATransientFailure drops the first poll connection so
+// the SDK doubles the poll interval, then verifies Pending().Interval and that
+// the resumed poll runs at exactly the doubled wait.
 func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	t.Parallel()
 	var failed sync.Once
+	var polls atomic.Int32
 	h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
-		fail := false
-		if r.URL.Path == fakeas.TokenPath {
-			failed.Do(func() { fail = true })
+		if r.URL.Path != fakeas.TokenPath {
+			return false
 		}
-		if fail {
+		polls.Add(1)
+		drop := false
+		failed.Do(func() { drop = true })
+		if !drop {
+			return false
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return true
 		}
-		return fail
+		conn, _, err := hj.Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+		return true
 	}})
 	h.pending()
 	h.clock.advance(interval)
@@ -664,9 +705,22 @@ func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	assert.Equal(t, delegation.StatePending, status.State)
 	assert.NotEmpty(t, status.Error, "the last error names the failed poll")
 
+	pending, ok := h.source.Pending()
+	require.True(t, ok, "Pending after transient poll failure")
+	assert.Equal(t, 2*interval, pending.Interval, "Pending().Interval reflects the doubled wait")
+
 	require.NoError(t, h.zone.Approve(status.UserCode))
-	// The failure can lengthen the wait, so move well past one interval.
-	h.clock.advance(time.Minute)
+	// Advancing by one original interval must not fire the resumed poll yet.
+	h.clock.advance(interval)
+	select {
+	case state := <-h.changes:
+		require.FailNow(t, "poll fired before the resumed interval elapsed", "entered %s", state)
+	default:
+	}
+	assert.Equal(t, int32(1), polls.Load(), "no second poll before the doubled interval")
+
+	// Advancing by the remaining interval fires the resumed poll at exactly 2*interval.
+	h.clock.advance(interval)
 	h.entered(delegation.StateAuthorized)
 	assert.Empty(t, h.source.Status().Error)
 	assert.Equal(t, 1, h.count(""), "device authorizations")
@@ -749,7 +803,7 @@ func TestNothingShowsTheDeviceCodeOrAToken(t *testing.T) {
 // token in the description of a refusal that maps to ErrExchangeDenied.
 func TestADeniedRefreshHidesTheRefreshToken(t *testing.T) {
 	t.Parallel()
-	for _, code := range []string{"access_denied", "unauthorized_client"} {
+	for _, code := range []string{"access_denied", "unauthorized_client", "invalid_target", "insufficient_authorization"} {
 		t.Run(code, func(t *testing.T) {
 			t.Parallel()
 			h := newHarness(t, setup{front: echo(fakeas.TokenPath, "refresh_token", code)})
@@ -774,7 +828,7 @@ func TestAPollErrorHidesTheDeviceCode(t *testing.T) {
 		want   delegation.State
 	}{
 		{"a poll the source resumes", http.StatusServiceUnavailable, delegation.StatePending},
-		{"a poll that ends the authorization", http.StatusBadRequest, delegation.StateUnauthorized},
+		{"a poll that ends the authorization", http.StatusBadRequest, delegation.StateDenied},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -817,8 +871,8 @@ func TestAPollErrorHidesTheDeviceCode(t *testing.T) {
 	}
 }
 
-// TestRevokeEndsTheGrantWhenTheZoneFails answers the revocation with a 500.
-// The cached token would serve the request if Revoke kept it.
+// TestRevokeEndsTheGrantWhenTheZoneFails answers the revocation with a 500
+// and confirms the source enters StateRevoked and refuses further requests.
 func TestRevokeEndsTheGrantWhenTheZoneFails(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -859,4 +913,354 @@ func TestRevokeEndsTheGrantWhenTheZoneFails(t *testing.T) {
 			require.ErrorIs(t, h.source.Authorize(t.Context()), delegation.ErrConflict)
 		})
 	}
+}
+
+// TestReauthorizationDropsEarlierCachedTokens verifies that when a grant ends
+// with invalid_grant and the owner approves a new grant, cached access tokens
+// from the earlier grant are not served.
+func TestReauthorizationDropsEarlierCachedTokens(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, setup{zone: fakeas.Options{
+		RefusedResources: map[string]fakeas.Refusal{other: {Code: "invalid_grant"}},
+	}})
+	h.authorized()
+	first, err := h.credential(resource)
+	require.NoError(t, err)
+	assert.Equal(t, 1, h.count(grantRefresh), "first refresh fills the cache")
+
+	_, err = h.credential(other)
+	require.ErrorIs(t, err, credential.ErrDelegationPending)
+	h.entered(delegation.StateUnauthorized)
+	h.entered(delegation.StatePending)
+	h.polling()
+
+	require.NoError(t, h.zone.Approve(h.source.Status().UserCode))
+	h.clock.advance(interval)
+	h.entered(delegation.StateAuthorized)
+
+	second, err := h.credential(resource)
+	require.NoError(t, err)
+	assert.NotEqual(t, first.Value, second.Value, "new grant must not serve the earlier grant's cached token")
+	assert.Equal(t, 3, h.count(grantRefresh), "second grant refreshes rather than hitting the old cache")
+}
+
+// TestRevokeRetriesUntilTheZoneAccepts verifies that a failed revocation keeps
+// the refresh token in the revoke-only slot and preserves Status.Error until a
+// later Revoke succeeds at the zone.
+func TestRevokeRetriesUntilTheZoneAccepts(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != fakeas.RevokePath {
+			return false
+		}
+		if attempts.Add(1) <= 2 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return true
+		}
+		return false
+	}})
+	h.authorized()
+
+	err := h.source.Revoke(t.Context())
+	require.ErrorContains(t, err, "revoke the grant at the zone")
+	h.entered(delegation.StateRevoked)
+	assert.NotEmpty(t, h.source.Status().Error, "first failure stays in Status.Error")
+
+	err = h.source.Revoke(t.Context())
+	require.ErrorContains(t, err, "revoke the grant at the zone")
+	assert.NotEmpty(t, h.source.Status().Error, "second failure keeps Status.Error")
+	assert.Equal(t, int32(2), attempts.Load(), "second Revoke retries the zone call")
+
+	require.NoError(t, h.source.Revoke(t.Context()), "third Revoke succeeds at the zone")
+	assert.Empty(t, h.source.Status().Error, "successful Revoke clears Status.Error")
+	assert.Equal(t, int32(3), attempts.Load(), "third Revoke called the zone")
+
+	require.NoError(t, h.source.Revoke(t.Context()), "fourth Revoke is a no-op")
+	assert.Equal(t, int32(3), attempts.Load(), "no zone call once nothing is left to revoke")
+}
+
+// TestRevokeStopsCachedTokensWhileARefreshRuns verifies that Revoke transitions
+// to StateRevoked immediately without waiting for an in-flight refresh, so no
+// cached tokens are served meanwhile, and that a waiting refresh caller stops
+// when its context is cancelled.
+func TestRevokeStopsCachedTokensWhileARefreshRuns(t *testing.T) {
+	t.Parallel()
+	refreshArrived := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var holdOnce sync.Once
+	h := newHarness(t, setup{
+		zone: fakeas.Options{RotateRefreshTokens: true},
+		front: func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != fakeas.TokenPath || r.ParseForm() != nil {
+				return false
+			}
+			if r.PostForm.Get("grant_type") == grantRefresh && r.PostForm.Get("resource") == other {
+				holdOnce.Do(func() {
+					close(refreshArrived)
+					<-releaseRefresh
+				})
+			}
+			return false
+		},
+	})
+	h.authorized()
+	_, err := h.credential(resource)
+	require.NoError(t, err, "fill the cache for resource")
+
+	// Start a refresh for other and block it at the zone.
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, rErr := h.credential(other)
+		refreshDone <- rErr
+	}()
+	select {
+	case <-refreshArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "refresh did not reach the zone")
+	}
+
+	// A waiter on the refreshing semaphore must stop when its context ends.
+	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, wErr := h.source.Credential(waiterCtx, "https://third.example.com")
+		waiterDone <- wErr
+	}()
+	cancelWaiter()
+	select {
+	case wErr := <-waiterDone:
+		require.ErrorIs(t, wErr, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "refresh waiter ignored context cancellation")
+	}
+
+	// Start Revoke while the refresh is still blocked.
+	revokeDone := make(chan error, 1)
+	go func() { revokeDone <- h.source.Revoke(t.Context()) }()
+	h.entered(delegation.StateRevoked)
+
+	// Cached tokens must be refused immediately even while the refresh is blocked.
+	for range 3 {
+		issued, cErr := h.credential(resource)
+		require.ErrorIs(t, cErr, credential.ErrDelegationMissing)
+		assert.Equal(t, credential.Issued{}, issued)
+	}
+
+	close(releaseRefresh)
+	select {
+	case rErr := <-refreshDone:
+		require.ErrorIs(t, rErr, credential.ErrDelegationMissing)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "in-flight refresh did not finish")
+	}
+	select {
+	case revErr := <-revokeDone:
+		require.NoError(t, revErr)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Revoke did not finish")
+	}
+}
+
+// TestStartDropsAuthorizationAfterRevoke holds RequestDeviceAuthorization at
+// the zone while Revoke runs and verifies the source stays revoked.
+func TestStartDropsAuthorizationAfterRevoke(t *testing.T) {
+	t.Parallel()
+	deviceArrived := make(chan struct{})
+	releaseDevice := make(chan struct{})
+	var holdOnce sync.Once
+	h := newHarness(t, setup{front: func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == fakeas.DevicePath {
+			holdOnce.Do(func() {
+				close(deviceArrived)
+				<-releaseDevice
+			})
+		}
+		return false
+	}})
+
+	credDone := make(chan error, 1)
+	go func() {
+		_, err := h.credential(resource)
+		credDone <- err
+	}()
+	select {
+	case <-deviceArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "device authorization did not reach the zone")
+	}
+
+	require.NoError(t, h.source.Revoke(t.Context()))
+	h.entered(delegation.StateRevoked)
+	close(releaseDevice)
+
+	select {
+	case err := <-credDone:
+		require.ErrorIs(t, err, credential.ErrDelegationMissing)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Credential did not return after release")
+	}
+	assert.Equal(t, delegation.StateRevoked, h.source.Status().State, "revoked must remain terminal")
+}
+
+// TestShutdownStopsPollInPending cancels Run's context while WaitForToken is
+// waiting and asserts Run returns promptly with the source still pending.
+func TestShutdownStopsPollInPending(t *testing.T) {
+	t.Parallel()
+	clock := newClock()
+	changes := make(chan delegation.State, 16)
+	zone := fakeas.New(fakeas.Options{
+		ClientSecrets:  map[string]string{clientID: clientSecret},
+		Interval:       interval,
+		DeviceLifetime: lifetime,
+		Now:            clock.Now,
+	})
+	server := httptest.NewTLSServer(zone)
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	source, err := delegation.New(delegation.Options{
+		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret,
+		Roots: roots, Clock: clock,
+		OnChange: func(state delegation.State) { changes <- state },
+	})
+	require.NoError(t, err)
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- source.Run(runCtx) }()
+
+	_, err = source.Credential(t.Context(), resource)
+	require.ErrorIs(t, err, credential.ErrDelegationPending)
+	select {
+	case got := <-changes:
+		require.Equal(t, delegation.StatePending, got)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "source did not enter pending")
+	}
+	select {
+	case <-clock.waits:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "poll did not start waiting")
+	}
+
+	cancelRun()
+	select {
+	case runErr := <-done:
+		require.NoError(t, runErr)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Run did not stop when its context was cancelled")
+	}
+	assert.Equal(t, delegation.StatePending, source.Status().State, "shutdown leaves state pending")
+}
+
+// TestConcurrentFailedStartSendsOneRequestAndRespectsContext verifies that
+// concurrent callers share a failing device authorization request without
+// sending duplicates, and that a waiter stops when its context is cancelled.
+func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
+	t.Parallel()
+	const callers = 8
+	deviceArrived := make(chan struct{})
+	releaseDevice := make(chan struct{})
+	var deviceCalls atomic.Int32
+	h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != fakeas.DevicePath {
+			return false
+		}
+		if deviceCalls.Add(1) == 1 {
+			close(deviceArrived)
+			<-releaseDevice
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		return true
+	}})
+
+	errs := make([]error, callers)
+	var group sync.WaitGroup
+	// Start the first caller and wait until it is in flight at the zone.
+	group.Go(func() { _, errs[0] = h.credential(resource) })
+	select {
+	case <-deviceArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "first device authorization did not reach the zone")
+	}
+
+	// Launch remaining callers that will wait on the in-flight start.
+	for i := 1; i < callers; i++ {
+		group.Go(func() { _, errs[i] = h.credential(resource) })
+	}
+
+	// A waiter whose context is cancelled returns immediately.
+	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, wErr := h.source.Credential(waiterCtx, resource)
+		waiterDone <- wErr
+	}()
+	cancelWaiter()
+	select {
+	case wErr := <-waiterDone:
+		require.ErrorIs(t, wErr, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "start waiter ignored context cancellation")
+	}
+
+	close(releaseDevice)
+	group.Wait()
+	for i, err := range errs {
+		require.ErrorIs(t, err, credential.ErrExchangeFailed, "caller %d", i)
+	}
+	assert.Equal(t, int32(1), deviceCalls.Load(), "only one device authorization request reached the zone")
+}
+
+// TestRefreshRotationSurvivesCallerCancellation cancels the caller's context
+// while a rotating refresh is in flight at the zone and verifies the rotated
+// refresh token is still stored so subsequent refreshes succeed.
+func TestRefreshRotationSurvivesCallerCancellation(t *testing.T) {
+	t.Parallel()
+	refreshArrived := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var holdOnce sync.Once
+	h := newHarness(t, setup{
+		zone: fakeas.Options{RotateRefreshTokens: true},
+		front: func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == fakeas.TokenPath && r.ParseForm() == nil && r.PostForm.Get("grant_type") == grantRefresh {
+				holdOnce.Do(func() {
+					close(refreshArrived)
+					<-releaseRefresh
+				})
+			}
+			return false
+		},
+	})
+	h.authorized()
+
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := h.source.Credential(reqCtx, resource)
+		firstDone <- err
+	}()
+	select {
+	case <-refreshArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "refresh did not reach the zone")
+	}
+
+	// Cancel the caller while the zone is rotating the refresh token.
+	cancelReq()
+	close(releaseRefresh)
+	select {
+	case err := <-firstDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "first refresh did not finish")
+	}
+
+	// A second refresh for another resource must succeed with the rotated token.
+	issued, err := h.credential(other)
+	require.NoError(t, err, "rotated refresh token was kept despite caller cancellation")
+	assert.NotEmpty(t, issued.Value)
+	assert.Equal(t, delegation.StateAuthorized, h.source.Status().State)
 }

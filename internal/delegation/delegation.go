@@ -44,10 +44,17 @@ const (
 
 // These are the OAuth error codes the state machine reads.
 const (
-	codeInvalidGrant       = "invalid_grant"
-	codeAccessDenied       = "access_denied"
-	codeUnauthorizedClient = "unauthorized_client"
+	codeInvalidGrant              = "invalid_grant"
+	codeExpiredToken              = "expired_token"
+	codeAccessDenied              = "access_denied"
+	codeUnauthorizedClient        = "unauthorized_client"
+	codeInvalidTarget             = "invalid_target"
+	codeInsufficientAuthorization = "insufficient_authorization"
 )
+
+// defaultPollInterval is the RFC 8628 section 3.2 default when a device
+// authorization response omits interval.
+const defaultPollInterval = 5 * time.Second
 
 // expirySkew is how long before its expiry a cached access token stops being
 // used. It covers the time the request takes to reach the upstream.
@@ -141,6 +148,13 @@ type flow struct {
 	generation uint64
 }
 
+// startCall coordinates concurrent device authorization requests so they share
+// one zone call and its outcome.
+type startCall struct {
+	done chan struct{}
+	err  error
+}
+
 // Source supplies credentials from the device grant. It satisfies
 // credential.Source.
 type Source struct {
@@ -155,12 +169,10 @@ type Source struct {
 	// so a send never blocks.
 	flows chan flow
 
-	// refreshing serializes refreshes and Revoke, so a rotated refresh token
-	// replaces the previous one before the next refresh reads it.
-	refreshing sync.Mutex
-	// starting serializes device authorization requests, so concurrent
-	// callers start one.
-	starting sync.Mutex
+	// refreshing is a one-slot semaphore that serializes refreshes and Revoke,
+	// so a rotated refresh token replaces the previous one before the next
+	// refresh reads it, and waiters can stop when their context ends.
+	refreshing chan struct{}
 
 	// mu guards every field below. NEVER hold it across a zone request.
 	mu    sync.Mutex
@@ -171,12 +183,20 @@ type Source struct {
 	// auth is the device authorization that waits. It is nil outside
 	// StatePending.
 	auth *oauth.DeviceAuthorization
+	// pollInterval is the wait between two polls of auth. It tracks the
+	// interval the poll loop is using, including slow_down and backoff.
+	pollInterval time.Duration
 	// stopPoll stops the poll of auth. It is nil when Run has not picked the
 	// device authorization up.
-	stopPoll     context.CancelFunc
+	stopPoll context.CancelFunc
+	// starting is the in-flight device authorization request, if any.
+	starting     *startCall
 	refreshToken string
-	cache        map[string]token
-	lastErr      string
+	// unrevokedToken holds a refresh token that Revoke still needs to revoke at
+	// the zone. refresh never reads it.
+	unrevokedToken string
+	cache          map[string]token
+	lastErr        string
 }
 
 // New builds the source in StateUnauthorized without reading from the
@@ -217,6 +237,7 @@ func New(opts Options) (*Source, error) {
 		clock:       clock,
 		onChange:    opts.OnChange,
 		flows:       make(chan flow, 1),
+		refreshing:  make(chan struct{}, 1),
 		state:       StateUnauthorized,
 		cache:       map[string]token{},
 	}, nil
@@ -269,7 +290,7 @@ func (s *Source) Pending() (Pending, bool) {
 	return Pending{
 		VerificationURI: page,
 		ExpiresAt:       s.auth.ExpiresAt,
-		Interval:        time.Duration(s.auth.Interval) * time.Second,
+		Interval:        s.pollInterval,
 	}, true
 }
 
@@ -289,35 +310,65 @@ func (s *Source) Run(ctx context.Context) error {
 // Authorize starts a device authorization from StateUnauthorized or
 // StateDenied. It returns ErrConflict in any other state.
 func (s *Source) Authorize(ctx context.Context) error {
-	return s.start(ctx, StateUnauthorized, StateDenied)
+	return s.start(ctx, "", StateUnauthorized, StateDenied)
 }
 
-// Revoke ends the grant. It drops the refresh token and every cached access
-// token before it calls the zone, so the proxy stops using the grant whatever
-// the zone answers. It returns the zone's error.
+// acquire claims a one-slot semaphore or stops when ctx ends.
+func acquire(ctx context.Context, sem chan struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("acquire delegation lock: %w", err)
+	}
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("acquire delegation lock: %w", ctx.Err())
+	}
+}
+
+// Revoke ends the grant. It moves to StateRevoked and drops the refresh token
+// and cached access tokens before waiting on any in-flight refresh, so no
+// request uses the grant after Revoke begins. If the zone call fails, it keeps
+// the token in a slot only Revoke reads and retries it on the next Revoke.
 func (s *Source) Revoke(ctx context.Context) error {
-	s.refreshing.Lock()
-	defer s.refreshing.Unlock()
+	s.mu.Lock()
+	if s.state != StateRevoked {
+		if s.refreshToken != "" {
+			s.unrevokedToken = s.refreshToken
+		}
+		s.leave(StateRevoked, "")
+	}
+	s.mu.Unlock()
+
+	if err := acquire(ctx, s.refreshing); err != nil {
+		return fmt.Errorf("wait to revoke the grant: %w", err)
+	}
+	defer func() { <-s.refreshing }()
 
 	s.mu.Lock()
-	refreshToken := s.refreshToken
-	s.leave(StateRevoked, "")
+	token := s.unrevokedToken
 	s.mu.Unlock()
-	if refreshToken == "" {
+	if token == "" {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, s.client.Timeout)
+	revokeCtx, cancel := context.WithTimeout(ctx, s.client.Timeout)
 	defer cancel()
-	err := oauth.RevokeToken(ctx, s.zoneURL,
-		oauth.RevokeTokenRequest{Token: refreshToken, Credential: s.client.Application},
+	err := oauth.RevokeToken(revokeCtx, s.zoneURL,
+		oauth.RevokeTokenRequest{Token: token, Credential: s.client.Application},
 		oauth.WithRevocationHTTPClient(s.client.HTTP),
 		oauth.WithRevocationRequestTimeout(s.client.Timeout),
 	)
 	if err == nil {
+		s.mu.Lock()
+		if s.unrevokedToken == token {
+			s.unrevokedToken = ""
+			s.lastErr = ""
+		}
+		s.mu.Unlock()
 		return nil
 	}
-	text := strings.ReplaceAll(err.Error(), refreshToken, redacted)
+	text := strings.ReplaceAll(err.Error(), token, redacted)
 	s.mu.Lock()
 	s.lastErr = text
 	s.mu.Unlock()
@@ -373,6 +424,9 @@ func (s *Source) poll(ctx context.Context, next flow) {
 		s.mu.Lock()
 		if s.generation == next.generation {
 			s.lastErr = s.scrub(err.Error())
+			if transient.Interval > 0 {
+				s.pollInterval = transient.Interval
+			}
 		}
 		s.mu.Unlock()
 		resume = []oauth.WaitForTokenOption{oauth.WithStartInterval(transient.Interval)}
@@ -380,33 +434,55 @@ func (s *Source) poll(ctx context.Context, next flow) {
 }
 
 // settle moves the state out of StatePending with the result of the poll. It
-// keeps the refresh token of an approval and discards the access token.
+// keeps the refresh token of an approval and discards the access token. If
+// Revoke already ran while an approval arrived, it saves the refresh token for
+// the next Revoke call.
 func (s *Source) settle(ctx context.Context, next flow, response *oauth.TokenResponse, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.state == StateRevoked {
+		if err == nil && response != nil && response.RefreshToken != "" {
+			s.unrevokedToken = response.RefreshToken
+		}
+		return
+	}
 	// A poll that Revoke or the shutdown stopped decides nothing.
 	if s.generation != next.generation || ctx.Err() != nil {
 		return
 	}
-	var zoneErr *oauth.OAuthError
-	switch {
-	case err == nil && response.RefreshToken == "":
-		s.leave(StateDenied, errNoRefreshToken.Error())
-	case err == nil:
-		s.auth = nil
-		s.refreshToken = response.RefreshToken
-		s.enter(StateAuthorized, "")
-	case errors.As(err, &zoneErr) && zoneErr.ErrorCode == codeAccessDenied:
-		s.leave(StateDenied, errRefused.Error())
-	default:
-		s.leave(StateUnauthorized, s.scrub(err.Error()))
+	if err != nil {
+		s.settleFailure(err)
+		return
 	}
+	if response.RefreshToken == "" {
+		s.leave(StateDenied, errNoRefreshToken.Error())
+		return
+	}
+	s.auth = nil
+	s.pollInterval = 0
+	s.refreshToken = response.RefreshToken
+	s.enter(StateAuthorized, "")
+}
+
+func (s *Source) settleFailure(err error) {
+	if zoneErr, ok := errors.AsType[*oauth.OAuthError](err); ok {
+		switch zoneErr.ErrorCode {
+		case codeExpiredToken:
+			s.leave(StateUnauthorized, s.scrub(err.Error()))
+			return
+		case codeAccessDenied:
+			s.leave(StateDenied, errRefused.Error())
+			return
+		}
+	}
+	s.leave(StateDenied, s.scrub(err.Error()))
 }
 
 // leave ends the current device authorization or grant and enters state. It
 // drops the device code and the refresh token. The caller holds s.mu.
 func (s *Source) leave(state State, lastErr string) {
 	s.auth = nil
+	s.pollInterval = 0
 	s.refreshToken = ""
 	s.enter(state, lastErr)
 }
@@ -436,40 +512,86 @@ func (s *Source) scrub(text string) string {
 	return text
 }
 
-// start requests one device authorization when the state is one of from, and
-// hands it to Run. Concurrent callers send one request. It returns
-// ErrConflict in any other state.
-func (s *Source) start(ctx context.Context, from ...State) error {
-	s.starting.Lock()
-	defer s.starting.Unlock()
-
-	s.mu.Lock()
-	state, generation := s.state, s.generation
-	s.mu.Unlock()
-	allowed := false
-	for _, candidate := range from {
-		allowed = allowed || candidate == state
+func pollIntervalOf(seconds int) time.Duration {
+	if seconds <= 0 {
+		return defaultPollInterval
 	}
-	if !allowed {
-		return fmt.Errorf("%w: it is %s", ErrConflict, state)
+	return time.Duration(seconds) * time.Second
+}
+
+// start requests one device authorization when the state is one of from, and
+// hands it to Run. Concurrent callers share the in-flight request and its
+// outcome, and waiters stop when ctx ends. It returns ErrConflict in any other
+// state.
+func (s *Source) start(ctx context.Context, lastErr string, from ...State) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("start device authorization: %w", err)
+	}
+	call, generation, err := s.beginStart(from)
+	if err != nil {
+		return err
+	}
+	if generation == 0 {
+		return waitStart(ctx, call)
 	}
 
 	// The request omits resource. The owner consents to the resources the zone
 	// holds for this client.
-	auth, err := s.device.RequestDeviceAuthorization(ctx, oauth.DeviceAuthorizationRequest{Scopes: scopes()})
+	reqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.client.Timeout)
+	defer cancel()
+	auth, reqErr := s.device.RequestDeviceAuthorization(reqCtx, oauth.DeviceAuthorizationRequest{Scopes: scopes()})
+	return s.finishStart(call, generation, lastErr, auth, reqErr)
+}
 
+func (s *Source) beginStart(from []State) (*startCall, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Revoke ran while the request was in flight.
-	if s.generation != generation {
-		return fmt.Errorf("%w: it is %s", ErrConflict, s.state)
+	if s.starting != nil {
+		return s.starting, 0, nil
 	}
-	if err != nil {
-		s.lastErr = err.Error()
-		return fmt.Errorf("request a device authorization: %w", err)
+	allowed := false
+	for _, candidate := range from {
+		allowed = allowed || candidate == s.state
+	}
+	if !allowed {
+		return nil, 0, fmt.Errorf("%w: it is %s", ErrConflict, s.state)
+	}
+	call := &startCall{done: make(chan struct{})}
+	s.starting = call
+	return call, s.generation + 1, nil
+}
+
+func waitStart(ctx context.Context, call *startCall) error {
+	select {
+	case <-call.done:
+		return call.err
+	case <-ctx.Done():
+		return fmt.Errorf("wait for device authorization: %w", ctx.Err())
+	}
+}
+
+func (s *Source) finishStart(
+	call *startCall, token uint64, lastErr string, auth *oauth.DeviceAuthorization, reqErr error,
+) error {
+	s.mu.Lock()
+	defer func() {
+		s.starting = nil
+		close(call.done)
+		s.mu.Unlock()
+	}()
+	// Revoke ran while the request was in flight.
+	if s.generation != token-1 {
+		call.err = fmt.Errorf("%w: it is %s", ErrConflict, s.state)
+		return call.err
+	}
+	if reqErr != nil {
+		s.lastErr = reqErr.Error()
+		call.err = fmt.Errorf("request a device authorization: %w", reqErr)
+		return call.err
 	}
 	s.auth = auth
-	s.enter(StatePending, "")
+	s.pollInterval = pollIntervalOf(auth.Interval)
+	s.enter(StatePending, lastErr)
 	s.flows <- flow{auth: *auth, generation: s.generation}
 	return nil
 }
@@ -506,7 +628,11 @@ func (s *Source) cached(resource string) (*credential.Issued, State) {
 // ask starts a device authorization for a request and returns the error the
 // request gets. A request starts one in StateUnauthorized only.
 func (s *Source) ask(ctx context.Context) error {
-	err := s.start(ctx, StateUnauthorized)
+	return s.askWithReason(ctx, "")
+}
+
+func (s *Source) askWithReason(ctx context.Context, lastErr string) error {
+	err := s.start(ctx, lastErr, StateUnauthorized)
 	if err == nil {
 		return credential.ErrDelegationPending
 	}
@@ -520,13 +646,17 @@ func (s *Source) ask(ctx context.Context) error {
 	return credential.ErrDelegationPending
 }
 
-// refresh redeems the refresh token for resource. One refresh runs at a time.
+// refresh redeems the refresh token for resource. One refresh runs at a time,
+// and the zone call runs with context.WithoutCancel so a cancelled caller does
+// not drop a rotated refresh token.
 func (s *Source) refresh(ctx context.Context, resource string) (credential.Issued, error) {
-	s.refreshing.Lock()
-	defer s.refreshing.Unlock()
+	if err := acquire(ctx, s.refreshing); err != nil {
+		return credential.Issued{}, fmt.Errorf("%w: %w", credential.ErrExchangeFailed, err)
+	}
+	defer func() { <-s.refreshing }()
 
-	// A refresh that held the mutex first can have filled the cache or ended
-	// the grant.
+	// A refresh or Revoke that ran first can have filled the cache or ended the
+	// grant.
 	issued, state := s.cached(resource)
 	if issued != nil {
 		return *issued, nil
@@ -535,12 +665,12 @@ func (s *Source) refresh(ctx context.Context, resource string) (credential.Issue
 		return credential.Issued{}, s.withoutGrant(ctx, state)
 	}
 	s.mu.Lock()
-	refreshToken := s.refreshToken
+	refreshToken, generation := s.refreshToken, s.generation
 	s.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(ctx, s.client.Timeout)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.client.Timeout)
 	defer cancel()
-	response, err := oauth.RefreshAuthorization(ctx, s.zoneURL,
+	response, err := oauth.RefreshAuthorization(refreshCtx, s.zoneURL,
 		oauth.RefreshAuthorizationRequest{
 			RefreshToken: refreshToken,
 			Credential:   s.client.Application,
@@ -550,11 +680,23 @@ func (s *Source) refresh(ctx context.Context, resource string) (credential.Issue
 		oauth.WithRefreshRequestTimeout(s.client.Timeout),
 	)
 	if err != nil {
-		return credential.Issued{}, s.refused(ctx, err, refreshToken)
+		return credential.Issued{}, s.refused(ctx, err, refreshToken, generation)
 	}
+	return s.storeRefresh(ctx, resource, generation, response)
+}
 
+func (s *Source) storeRefresh(
+	ctx context.Context, resource string, generation uint64, response *oauth.TokenResponse,
+) (credential.Issued, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.generation != generation {
+		state := s.state
+		if state == StateRevoked && response.RefreshToken != "" {
+			s.unrevokedToken = response.RefreshToken
+		}
+		s.mu.Unlock()
+		return credential.Issued{}, s.withoutGrant(ctx, state)
+	}
 	if response.RefreshToken != "" {
 		s.refreshToken = response.RefreshToken
 	}
@@ -563,13 +705,14 @@ func (s *Source) refresh(ctx context.Context, resource string) (credential.Issue
 		lifetime := time.Duration(*response.ExpiresIn) * time.Second
 		s.cache[resource] = token{issued: result, expires: s.clock.Now().Add(lifetime)}
 	}
+	s.mu.Unlock()
 	return result, nil
 }
 
 // refused maps a refresh failure to the error the request gets. On
 // invalid_grant the grant is gone, so the source starts a new device
 // authorization. Every other failure leaves the state alone.
-func (s *Source) refused(ctx context.Context, err error, refreshToken string) error {
+func (s *Source) refused(ctx context.Context, err error, refreshToken string, generation uint64) error {
 	text := strings.ReplaceAll(err.Error(), refreshToken, redacted)
 	var zoneErr *oauth.OAuthError
 	if !errors.As(err, &zoneErr) {
@@ -578,10 +721,15 @@ func (s *Source) refused(ctx context.Context, err error, refreshToken string) er
 	switch zoneErr.ErrorCode {
 	case codeInvalidGrant:
 		s.mu.Lock()
+		if s.generation != generation {
+			state := s.state
+			s.mu.Unlock()
+			return s.withoutGrant(ctx, state)
+		}
 		s.leave(StateUnauthorized, text)
 		s.mu.Unlock()
-		return s.ask(ctx)
-	case codeAccessDenied, codeUnauthorizedClient:
+		return s.askWithReason(ctx, text)
+	case codeAccessDenied, codeUnauthorizedClient, codeInvalidTarget, codeInsufficientAuthorization:
 		message := strings.ReplaceAll(zoneErr.Message, refreshToken, redacted)
 		return fmt.Errorf("%w: %s", credential.ErrExchangeDenied, message)
 	default:
