@@ -494,6 +494,9 @@ func TestDecision(t *testing.T) {
 		wantErr error
 		// want is the answer of the control routes.
 		want answer
+		// wantPoll is the poll answer after a refused decision. Zero uses the
+		// decision's own expected poll answer.
+		wantPoll answer
 	}{
 		{
 			name: "a pending authorization takes a decision",
@@ -504,6 +507,10 @@ func TestDecision(t *testing.T) {
 			before:  func(*testing.T, *fakeas.Server, *clock, string) string { return "NONE-NONE" },
 			wantErr: fakeas.ErrUnknownUserCode,
 			want:    answer{status: http.StatusNotFound, code: "unknown_user_code"},
+			wantPoll: answer{
+				status: http.StatusBadRequest, code: "authorization_pending",
+				description: "the owner has not decided",
+			},
 		},
 		{
 			name: "a decided authorization takes no second decision",
@@ -514,6 +521,10 @@ func TestDecision(t *testing.T) {
 			},
 			wantErr: fakeas.ErrNotPending,
 			want:    answer{status: http.StatusConflict, code: "not_pending"},
+			wantPoll: answer{
+				status: http.StatusBadRequest, code: "access_denied",
+				description: "the owner refused the device authorization",
+			},
 		},
 		{
 			name: "an expired authorization takes no decision",
@@ -523,6 +534,10 @@ func TestDecision(t *testing.T) {
 			},
 			wantErr: fakeas.ErrNotPending,
 			want:    answer{status: http.StatusConflict, code: "not_pending"},
+			wantPoll: answer{
+				status: http.StatusBadRequest, code: "expired_token",
+				description: "the device code expired",
+			},
 		},
 	}
 	decisions := []struct {
@@ -557,11 +572,12 @@ func TestDecision(t *testing.T) {
 			}
 			check := func(t *testing.T, zone *fakeas.Server, deviceCode string) {
 				t.Helper()
+				wantPoll := decision.want
 				if tc.wantErr != nil {
-					return
+					wantPoll = tc.wantPoll
 				}
 				got, _ := poll(t, zone, deviceCode, client)
-				assert.Equal(t, decision.want, got, "the poll after the decision")
+				assert.Equal(t, wantPoll, got, "the poll after the decision")
 			}
 			t.Run(tc.name+"/"+decision.name+"/method", func(t *testing.T) {
 				t.Parallel()
@@ -889,4 +905,92 @@ func TestLogExchangesDeviceLines(t *testing.T) {
 	} {
 		assert.NotContains(t, log.String(), secret, "the log holds the %s", name)
 	}
+}
+
+// TestRefreshRejectsMultipleResources checks that a refresh naming more than
+// one resource parameter returns invalid_target.
+func TestRefreshRejectsMultipleResources(t *testing.T) {
+	t.Parallel()
+	zone, _ := deviceZone(fakeas.Options{})
+	refreshToken, _ := approved(t, zone)
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"resource":      {resource, "https://other.example/"},
+	}
+	got, _ := send(t, zone, fakeas.TokenPath, form, client)
+	assert.Equal(t, answer{
+		status: http.StatusBadRequest, code: "invalid_target",
+		description: "this server accepts at most one resource per refresh",
+	}, got, "multiple resources")
+}
+
+// TestDeviceDurationsRoundUpToWholeSeconds checks that sub-second and
+// fractional Interval and DeviceLifetime values round up to whole seconds in
+// both the advertised response and the enforced timing.
+func TestDeviceDurationsRoundUpToWholeSeconds(t *testing.T) {
+	t.Parallel()
+	zone, clk := deviceZone(fakeas.Options{
+		Interval:       1500 * time.Millisecond,
+		DeviceLifetime: 500 * time.Millisecond,
+	})
+	got, body := send(t, zone, fakeas.DevicePath, url.Values{"scope": {otherScope}}, client)
+	require.Equal(t, answer{status: http.StatusOK}, got, "device authorization")
+	assert.Equal(t, map[string]any{"interval": float64(2), "expires_in": float64(1)},
+		map[string]any{"interval": body["interval"], "expires_in": body["expires_in"]},
+		"fractional durations round up to whole seconds")
+
+	// A poll after 1s on a 2s interval must still get slow_down when not expired.
+	zone2, clk2 := deviceZone(fakeas.Options{
+		Interval:       1500 * time.Millisecond,
+		DeviceLifetime: 10 * time.Second,
+	})
+	deviceCode, _ := authorize(t, zone2)
+	got, _ = poll(t, zone2, deviceCode, client)
+	require.Equal(t, "authorization_pending", got.code, "first poll")
+	clk2.advance(1500 * time.Millisecond)
+	got, _ = poll(t, zone2, deviceCode, client)
+	assert.Equal(t, "slow_down", got.code, "1.5s is shorter than the rounded 2s interval")
+	clk2.advance(2 * time.Second)
+	got, _ = poll(t, zone2, deviceCode, client)
+	assert.Equal(t, "authorization_pending", got.code, "2s meets the rounded interval")
+	_ = clk
+}
+
+// TestRefreshIgnoresExchangeTokens checks that Options.Tokens only affects
+// token exchange and does not leak token_type or method fields into refresh
+// responses.
+func TestRefreshIgnoresExchangeTokens(t *testing.T) {
+	t.Parallel()
+	zone, _ := deviceZone(fakeas.Options{
+		Tokens: map[string]fakeas.Token{
+			resource: {Type: "Keycard-API-Key", UserID: "u-1", Method: json.RawMessage(`{"header":"X-Api-Key"}`)},
+		},
+	})
+	refreshToken, _ := approved(t, zone)
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"resource":      {resource},
+	}
+	got, body := send(t, zone, fakeas.TokenPath, form, client)
+	require.Equal(t, answer{status: http.StatusOK}, got, "refresh")
+	assert.Equal(t, "Bearer", body["token_type"], "token_type")
+	assert.NotContains(t, body, "user_id", "user_id")
+	assert.NotContains(t, body, "method", "method")
+}
+
+// TestRequestGrantEmptyOutsideTokenPath checks that a grant_type parameter
+// posted to non-token endpoints is not recorded in Request.Grant.
+func TestRequestGrantEmptyOutsideTokenPath(t *testing.T) {
+	t.Parallel()
+	zone, _ := deviceZone(fakeas.Options{})
+	got, _ := send(t, zone, fakeas.DevicePath, url.Values{
+		"scope":      {otherScope},
+		"grant_type": {"refresh_token"},
+	}, client)
+	require.Equal(t, answer{status: http.StatusOK}, got, "device authorization")
+	requests := zone.Requests()
+	require.Len(t, requests, 1, "recorded requests")
+	assert.Empty(t, requests[0].Grant, "Grant outside TokenPath")
 }

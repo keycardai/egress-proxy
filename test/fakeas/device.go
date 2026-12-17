@@ -31,13 +31,14 @@ const (
 // Owner is the sub claim of every token a device authorization leads to.
 const Owner = "owner"
 
-// RFC 8628 section 3.5 error codes, and the RFC 6749 section 5.2 code for a
-// scope the server refuses.
+// RFC 8628 section 3.5 error codes, RFC 6749 section 5.2 invalid_scope, and
+// RFC 8707 section 2 invalid_target.
 const (
 	codeAuthorizationPending = "authorization_pending"
 	codeSlowDown             = "slow_down"
 	codeExpiredToken         = "expired_token"
 	codeInvalidScope         = "invalid_scope"
+	codeInvalidTarget        = "invalid_target"
 )
 
 // Error codes returned by the control routes.
@@ -193,7 +194,7 @@ func (s *Server) startFlow(r *http.Request, record *Request, secret string) (map
 		"user_code":                 userCode,
 		"verification_uri":          page,
 		"verification_uri_complete": page + "?user_code=" + userCode,
-		"expires_in":                int(s.opts.DeviceLifetime / time.Second),
+		fieldExpiresIn:              int(s.opts.DeviceLifetime / time.Second),
 		"interval":                  int(s.opts.Interval / time.Second),
 	}, nil
 }
@@ -219,14 +220,15 @@ func (s *Server) deviceGrant(issuer string, record *Request) (map[string]any, *d
 		return nil, refusal
 	}
 	flow.state = flowRedeemed
-	response := s.grantResponse("", accessToken(issuer, flow.client, "", s.opts.Now()))
+	response := grantResponse(accessToken(issuer, flow.client, "", s.opts.Now()))
 	response["refresh_token"] = s.newRefreshToken(refreshGrant{client: flow.client, userCode: flow.userCode})
 	response["scope"] = flow.scope
 	return response, nil
 }
 
 // poll returns the RFC 8628 section 3.5 denial for a poll that does not return
-// tokens. The interval stays the one the device authorization response named.
+// tokens. A poll sooner than Options.Interval after the previous one gets
+// slow_down.
 func (s *Server) poll(flow *deviceFlow) *denial {
 	now := s.opts.Now()
 	early := flow.polled && now.Sub(flow.lastPoll) < s.opts.Interval
@@ -259,6 +261,9 @@ func (s *Server) refreshGrant(issuer string, record *Request) (map[string]any, *
 		return nil, badRequest(codeInvalidGrant, "the refresh token is not one this client can use")
 	}
 	record.UserCode = grant.userCode
+	if len(record.Form["resource"]) > 1 {
+		return nil, badRequest(codeInvalidTarget, "this server accepts at most one resource per refresh")
+	}
 	resource := record.Form.Get("resource")
 	if refused, ok := s.opts.RefusedResources[resource]; ok {
 		return nil, &denial{
@@ -267,7 +272,7 @@ func (s *Server) refreshGrant(issuer string, record *Request) (map[string]any, *
 			Description: "this server refuses a refresh for " + resource,
 		}
 	}
-	response := s.grantResponse(resource, accessToken(issuer, grant.client, resource, s.opts.Now()))
+	response := grantResponse(accessToken(issuer, grant.client, resource, s.opts.Now()))
 	if s.opts.RotateRefreshTokens {
 		delete(s.refreshTokens, token)
 		response["refresh_token"] = s.newRefreshToken(grant)
@@ -320,10 +325,24 @@ func (s *Server) newRefreshToken(grant refreshGrant) string {
 
 // grantResponse is the token response of the device_code and refresh_token
 // grants.
-func (s *Server) grantResponse(resource, value string) map[string]any {
-	response := s.tokenResponse(resource, value)
-	delete(response, "issued_token_type")
-	return response
+func grantResponse(value string) map[string]any {
+	return map[string]any{
+		"access_token": value,
+		"token_type":   "Bearer",
+		fieldExpiresIn: expiresIn,
+	}
+}
+
+// wholeSeconds rounds positive durations up to whole seconds so the integer
+// seconds advertised in RFC 8628 responses match the enforced duration.
+func wholeSeconds(duration, fallback time.Duration) time.Duration {
+	if duration <= 0 {
+		return fallback
+	}
+	if rem := duration % time.Second; rem != 0 {
+		return duration - rem + time.Second
+	}
+	return duration
 }
 
 // accessToken builds an unsigned JWT for the owner. Each call returns a

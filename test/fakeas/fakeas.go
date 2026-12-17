@@ -91,12 +91,12 @@ type Options struct {
 	// Assertions checks the signature, issuer, audience and expiry of each
 	// client assertion. When it is nil, the server refuses every assertion.
 	Assertions *oidc.IDTokenVerifier
-	// Interval is the least time between two polls of one device code, in
-	// whole seconds. A poll that comes sooner gets slow_down. The default is 5
-	// seconds.
+	// Interval is the least time between two polls of one device code. A poll
+	// that comes sooner gets slow_down. Sub-second and fractional values round
+	// up to whole seconds. The default is 5 seconds.
 	Interval time.Duration
-	// DeviceLifetime is how long a device code stays valid, in whole seconds.
-	// The default is 10 minutes.
+	// DeviceLifetime is how long a device code stays valid. Sub-second and
+	// fractional values round up to whole seconds. The default is 10 minutes.
 	DeviceLifetime time.Duration
 	// RefusedResources maps a resource to the error that a refresh for it
 	// gets. It models a resource that is not a dependency of the client.
@@ -169,8 +169,8 @@ func New(opts Options) *Server {
 	if opts.Namespace == "" {
 		opts.Namespace = defaultNamespace
 	}
-	opts.Interval = cmp.Or(opts.Interval, defaultInterval)
-	opts.DeviceLifetime = cmp.Or(opts.DeviceLifetime, defaultDeviceLifetime)
+	opts.Interval = wholeSeconds(opts.Interval, defaultInterval)
+	opts.DeviceLifetime = wholeSeconds(opts.DeviceLifetime, defaultDeviceLifetime)
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -277,12 +277,14 @@ func readRequest(r *http.Request) (Request, string, *denial) {
 	basicID, basicSecret, hasBasic := r.BasicAuth()
 	record := Request{
 		Path:     r.URL.Path,
-		Grant:    r.PostForm.Get("grant_type"),
 		Resource: r.PostForm.Get("resource"),
 		Form:     r.PostForm,
 		ClientID: r.PostForm.Get("client_id"),
 		HasBasic: hasBasic,
 		Subject:  claimSub(r.PostForm.Get("subject_token")),
+	}
+	if r.URL.Path == TokenPath {
+		record.Grant = r.PostForm.Get("grant_type")
 	}
 	if hasBasic {
 		record.ClientID = basicID
@@ -332,13 +334,17 @@ func (s *Server) grant(r *http.Request, record *Request, secret string) (map[str
 	}
 }
 
+// fieldExpiresIn is the OAuth response field for token and device code
+// lifetimes in seconds.
+const fieldExpiresIn = "expires_in"
+
 // tokenResponse is the token response for a granted resource.
 func (s *Server) tokenResponse(resource, value string) map[string]any {
 	token := s.opts.Tokens[resource]
 	response := map[string]any{
 		"access_token":      value,
 		"token_type":        cmp.Or(token.Type, "Bearer"),
-		"expires_in":        expiresIn,
+		fieldExpiresIn:      expiresIn,
 		"issued_token_type": issuedTypeAccessToken,
 	}
 	if token.UserID != "" {
@@ -474,8 +480,7 @@ func unknownClient(description string) *denial {
 	}
 }
 
-// grantShape rejects a request that is not an impersonating exchange. The
-// device_code and refresh_token grants do not reach it.
+// grantShape rejects a request that is not an impersonating exchange.
 func grantShape(form url.Values) *denial {
 	if form.Get("grant_type") != grantTokenExchange {
 		return &denial{
