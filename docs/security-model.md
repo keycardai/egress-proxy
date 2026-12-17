@@ -322,6 +322,18 @@ one of `identity.workload_token_file` and `identity.client_secret_file`.
 | The credential the zone issued reaches the audit stream or the log. | The record holds the method, the path without its query, and the host. Text on the forward path passes through `credential.Redact`. `/info` and the start-up announcement name the zone, the user, and the mechanism, never the credential or secret. | `TestNoCredentialReachesARecordOrALogLine`, `TestDescribeNamesTheSourceAndNoSecret`, `token_exchange.txtar` |
 | The zone's error text reaches the audit stream. | `decision.error` holds the zone's `error_description` as the zone wrote it. The proxy does not redact that field, and a Keycard zone does not put secrets in it. The 1 MiB response limit bounds how much of it can reach one record. Treat the field as text the zone controls when a zone outside Keycard is configured. | `TestTheExchangeRefusesAnUnsafeZone` |
 
+### Device delegation
+
+`identity.delegation: device_code` selects device delegation in the
+configuration document, with optional settings under `identity.device_code`.
+The owner approves a device authorization that the proxy starts with its
+client authentication.
+
+| Threat | Mitigation | Test |
+|---|---|---|
+| The workload runs a device flow through the proxy. | In `device_code` mode the proxy refuses a document with an endpoint on the host of `zone_url`. The check covers only the host of `zone_url`, not a subdomain or a `device_authorization_endpoint` or token endpoint on another host that discovery returns. When transparent capture is configured, the runtime has no other route to the zone. | `TestParseRefusesInvalidDelegation/an_endpoint_on_the_zone_host`, `TestParseRefusesInvalidDelegation/an_endpoint_on_the_zone_host_in_another_case`, `TestParseRefusesInvalidDelegation/an_endpoint_on_the_zone_host_and_another_port`, `TestParseRefusesInvalidDelegation/a_cleartext_endpoint_on_the_zone_host`, `TestParseRefusesInvalidDelegation/an_endpoint_on_a_zone_host_written_with_a_port_and_a_trailing_dot`, `TestParseRefusesInvalidDelegation/an_endpoint_on_a_zone_host_written_with_two_trailing_dots` |
+| The zone has an internationalized host, and an endpoint names its ASCII form. | The proxy compares an endpoint with the ASCII form of the zone's host, which is the name the client resolves. In `device_code` mode it refuses a zone host that has characters outside ASCII and no ASCII form. | `TestParseRefusesInvalidDelegation/an_endpoint_on_the_ASCII_form_of_an_internationalized_zone_host`, `TestParseRefusesInvalidDelegation/an_internationalized_zone_host_with_no_ASCII_form` |
+
 ### Certificate authority
 
 | Threat | Mitigation | Test |
