@@ -155,6 +155,14 @@ prints the response, and exits non-zero unless the status is 200. It gets
 the socket path from `--admin` or `EGRESS_PROXY_ADMIN`, or uses the
 default. It does not read the configuration document.
 
+`egress-proxy delegation <status|authorize|revoke>` connects to the same
+socket, found the same way. In device mode `status` prints the delegation as
+JSON, which holds the user code and the verification page while an
+authorization waits for the owner. `authorize` starts a device authorization
+and `revoke` ends the grant. Each exits non-zero unless the status is 2xx.
+Run it with `kubectl exec` in the proxy container, because no other
+container can open the socket.
+
 To move the socket, set `EGRESS_PROXY_ADMIN` on the proxy container. If you
 set `listen.admin` in the document instead, the proxy listens on the new
 path but the probe still connects to the default. The startup probe fails

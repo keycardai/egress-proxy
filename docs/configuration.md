@@ -149,6 +149,34 @@ endpoint.
 it. An explicit `delegation: impersonation` and an absent `delegation` share
 the same effective mode and the same digest.
 
+In `device_code` mode the first request that needs a credential starts one
+device authorization. Until the owner approves, the proxy answers such a
+request inside the tunnel with 511 and
+`X-Keycard-Deny-Reason: delegation_pending`. The CONNECT answer does not
+change, and the proxy does not read the request body. The answer has
+`Cache-Control: no-store`, a `Retry-After` of the zone's poll interval in
+seconds, and an `application/problem+json` body:
+
+```json
+{
+  "type": "https://keycard.ai/problems/egress-proxy/delegation-pending",
+  "title": "Waiting for the owner to approve access",
+  "status": 511,
+  "error": "authorization_pending",
+  "detail": "Approve at https://zone.example/device. The code is available to the operator of this proxy.",
+  "verification_uri": "https://zone.example/device",
+  "expires_at": "2026-01-01T00:10:00Z"
+}
+```
+
+`verification_uri` is `device_code.approval_url` when it is set, and the
+zone's verification page otherwise. The body never holds the user code or a
+link that includes it. The operator reads the code from the admin socket.
+
+After the owner refuses, and after a revocation, the proxy answers 403 with
+`delegation_missing` until an operator starts another authorization. The
+proxy holds the grant in process memory, so a restart needs a new approval.
+
 A client secret uses `client_secret_basic` and names no ServiceAccount. A zone
 that accepts the secret permits impersonation based on that secret alone. Bind
 the application credential to one user in the zone. Read the known limits in
@@ -200,6 +228,25 @@ and `EGRESS_PROXY_ADMIN` the serving process reads, because it runs in the
 same container. The proxy image has no shell and no curl, so this subcommand
 is how the kubelet's probes, an operator and the e2e tests reach the
 admin surface.
+
+In device mode the admin socket also serves the delegation. In impersonate
+mode these routes answer 404.
+
+| Route | Answer |
+|---|---|
+| `GET /delegation` | 200 with the delegation status as JSON: `state`, and for a pending authorization `user_code`, `verification_uri`, `verification_uri_complete` and `expires_at`. `error` holds the last failure of a device authorization or of the grant. The state is one of `unauthorized`, `pending`, `authorized`, `denied` and `revoked`. |
+| `POST /delegation/authorize` | 202 with the status once a device authorization starts. 409 in a state that cannot start one, which is every state but `unauthorized` and `denied`. 502 when the zone refuses or cannot be reached. |
+| `POST /delegation/revoke` | 200 with the status. The proxy drops the refresh token and every cached access token and revokes the grant at the zone. A second call answers the same. 502 when the zone call fails, and the proxy drops the tokens anyway. The zone call runs to its end when the caller hangs up, and `error` in the status holds its failure. |
+
+`/info` and the start-up announcement hold a `delegation` object with the
+`zone`, the `client`, the `mode` and, in device mode, the `state`. They never
+hold a token. `/readyz` does not wait for the owner's approval.
+
+`egress-proxy delegation <status|authorize|revoke>` calls those routes on
+the socket that `probe` dials, which it finds the same way. It prints the
+answer and exits non-zero on any status outside 2xx. It waits up to 60 s for
+an answer, because `authorize` and `revoke` call the zone within
+`limits.exchange_timeout`. Keep that limit under 60 s in device mode.
 
 `egress-proxy settings` prints the settings this binary accepts as JSON,
 with no document and no socket: every variable in the table above, the flag

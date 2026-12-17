@@ -414,6 +414,16 @@ func TestASourceFailureClassIsItsDenialReason(t *testing.T) {
 			wantReason: policy.ReasonCredentialUnavailable, wantStatus: http.StatusForbidden,
 		},
 		{
+			name: "the owner has not approved the delegation", err: credential.ErrDelegationPending,
+			wantReason: policy.ReasonDelegationPending, wantStatus: http.StatusNetworkAuthenticationRequired,
+		},
+		{
+			name: "the owner refused the delegation or it was revoked", err: credential.ErrDelegationMissing,
+			// A retry returns the same answer, so the status is not one a
+			// client retries.
+			wantReason: policy.ReasonDelegationMissing, wantStatus: http.StatusForbidden,
+		},
+		{
 			name: "a failure in no class at all", err: errSomethingElse,
 			wantReason: policy.ReasonCredentialUnavailable, wantStatus: http.StatusForbidden,
 		},

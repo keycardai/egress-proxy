@@ -31,6 +31,7 @@ import (
 	"github.com/keycardai/egress-proxy/internal/ca"
 	"github.com/keycardai/egress-proxy/internal/config"
 	"github.com/keycardai/egress-proxy/internal/credential"
+	"github.com/keycardai/egress-proxy/internal/delegation"
 	"github.com/keycardai/egress-proxy/internal/dns"
 	"github.com/keycardai/egress-proxy/internal/exchange"
 	"github.com/keycardai/egress-proxy/internal/netsetup"
@@ -215,8 +216,8 @@ func env(name string) cli.ValueSourceChain {
 }
 
 // command builds the command line. Running it with no subcommand serves
-// the proxy. A subcommand serves nothing: probe reads this process's admin
-// socket, and settings prints what the binary accepts.
+// the proxy. A subcommand serves nothing: probe and delegation call this
+// process's admin socket, and settings prints what the binary accepts.
 func command(stdout, stderr io.Writer, action func(context.Context, flags) error) *cli.Command {
 	var opts flags
 	return &cli.Command{
@@ -231,7 +232,9 @@ func command(stdout, stderr io.Writer, action func(context.Context, flags) error
 		ErrWriter:       stderr,
 		HideHelpCommand: true,
 		Flags:           flagSet(&opts),
-		Commands:        []*cli.Command{probeCommand(&opts, stdout), settingsCommand(stdout)},
+		Commands: []*cli.Command{
+			probeCommand(&opts, stdout), delegationCommand(&opts, stdout), settingsCommand(stdout),
+		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			if opts.configPath == "" {
 				return errNoConfig
@@ -254,6 +257,9 @@ type process struct {
 	matcher     *policy.Matcher
 	authority   *ca.Authority
 	credentials credential.Source
+	// delegation is the credential source in device mode. It is nil in
+	// every other mode.
+	delegation  *delegation.Source
 	server      *proxy.Server
 	admin       *admin.Server
 	transparent *transparent.Frontend
@@ -310,7 +316,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 	if err != nil {
 		return nil, err
 	}
-	credentials, err := credentialSource(cfg, deny, roots)
+	credentials, device, err := credentialSource(cfg, deny, roots, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -328,6 +334,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 		Audit:                 sink,
 		UpstreamRoots:         roots,
 		Credentials:           credentials,
+		Pending:               pendingOf(device),
 		Logger:                logger,
 		MaxConnections:        cfg.Limits.MaxConnections,
 		IdleTimeout:           cfg.Limits.IdleTimeout.Duration(),
@@ -339,7 +346,7 @@ func build(ctx context.Context, cfg *config.Config, logger *slog.Logger, stdout 
 	}
 	proc := &process{
 		cfg: cfg, logger: logger, matcher: matcher, authority: authority,
-		credentials: credentials, server: server, certPath: certPath,
+		credentials: credentials, delegation: device, server: server, certPath: certPath,
 	}
 	if err := proc.buildFrontends(ctx, sink); err != nil {
 		return nil, err
@@ -363,9 +370,11 @@ func (p *process) buildFrontends(ctx context.Context, sink audit.Sink) error {
 	if p.resolver, err = nameResolver(p.cfg, receipt, sink, p.logger); err != nil {
 		return err
 	}
-	p.admin, err = admin.New(ctx, admin.Options{
-		Path: p.cfg.Listen.Admin, Info: p.info, Ready: p.ready, Logger: p.logger,
-	})
+	opts := admin.Options{Path: p.cfg.Listen.Admin, Info: p.info, Ready: p.ready, Logger: p.logger}
+	if p.delegation != nil {
+		opts.Delegation = p.delegation
+	}
+	p.admin, err = admin.New(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("admin socket: %w", err)
 	}
@@ -421,44 +430,124 @@ func (p *process) announce() {
 		return
 	}
 	p.logger.Warn("credential source", slog.String("source", p.credentials.Describe()))
+	if delegated := p.delegationInfo(); delegated != nil {
+		p.logger.Info("delegation", slog.Any("delegation", delegated))
+	}
+}
+
+// delegationInfo names the zone, the client, the delegation mode and, in
+// device mode, the state. It never names a token. It is nil without an
+// identity section.
+func (p *process) delegationInfo() map[string]any {
+	identity := p.cfg.Identity
+	if identity == nil {
+		return nil
+	}
+	delegated := map[string]any{"zone": identity.ZoneURL, "client": identity.ClientID, "mode": "impersonate"}
+	if p.delegation != nil {
+		delegated["mode"] = "device"
+		delegated["state"] = p.delegation.Status().State
+	}
+	return delegated
 }
 
 // errCredentials names a credential source that this build cannot construct.
 var errCredentials = errors.New("credentials")
 
-// credentialSource builds the configured source. It returns nil when none is set.
+// credentialSource builds the configured source. It returns nil when none is
+// set. The second result is the same source in device mode, and nil in every
+// other mode.
 //
-//nolint:ireturn // delegating the constructor to the configured source is intentional
-func credentialSource(cfg *config.Config, deny *policy.DenyList, roots *x509.CertPool) (credential.Source, error) {
+//nolint:ireturn // the proxy takes the interface, and each mode has a source of its own
+func credentialSource(
+	cfg *config.Config, deny *policy.DenyList, roots *x509.CertPool, logger *slog.Logger,
+) (credential.Source, *delegation.Source, error) {
 	switch kind := cfg.CredentialSource(); kind {
 	case config.SourceNone:
-		return nil, nil //nolint:nilnil // no source is a posture, not a failure
+		return nil, nil, nil
 	case config.SourceStaticFile:
 		source, err := credential.LoadStaticFile(cfg.Credentials.StaticFile)
 		if err != nil {
-			return nil, fmt.Errorf("credentials: %w", err)
+			return nil, nil, fmt.Errorf("credentials: %w", err)
 		}
-		return source, nil
+		return source, nil, nil
 	case config.SourceExchange:
-		return tokenExchange(cfg, deny, roots)
+		source, err := tokenExchange(cfg, deny, roots)
+		if err != nil {
+			return nil, nil, err
+		}
+		return source, nil, nil
 	case config.SourceDeviceCode:
-		fallthrough
+		source, err := deviceDelegation(cfg, deny, roots, logger)
+		if err != nil {
+			return nil, nil, err
+		}
+		return source, source, nil
 	default:
-		return nil, fmt.Errorf("%w: %q is not a source this build reads", errCredentials, kind)
+		return nil, nil, fmt.Errorf("%w: %q is not a source this build reads", errCredentials, kind)
 	}
 }
 
+// clientSecret reads the client secret when the document names one. The
+// proxy reads it once, so a rotated secret takes effect after restart.
+func clientSecret(cfg *config.Config) (string, error) {
+	if cfg.Identity.ClientSecretFile == "" {
+		return "", nil
+	}
+	secret, err := credential.ReadSecretFile(cfg.Identity.ClientSecretFile)
+	if err != nil {
+		return "", fmt.Errorf("credentials: %w", err)
+	}
+	return secret, nil
+}
+
+// deviceDelegation builds a source that holds the grant the owner approves.
+// The grant lives in this process alone, so a restart needs a new approval.
+func deviceDelegation(
+	cfg *config.Config, deny *policy.DenyList, roots *x509.CertPool, logger *slog.Logger,
+) (*delegation.Source, error) {
+	secret, err := clientSecret(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var approvalURL string
+	if cfg.Identity.DeviceCode != nil {
+		approvalURL = cfg.Identity.DeviceCode.ApprovalURL
+	}
+	source, err := delegation.New(delegation.Options{
+		ZoneURL:           cfg.Identity.ZoneURL,
+		ClientID:          cfg.Identity.ClientID,
+		WorkloadTokenFile: cfg.Identity.WorkloadTokenFile,
+		ClientSecret:      secret,
+		ApprovalURL:       approvalURL,
+		Timeout:           cfg.Limits.ExchangeTimeout.Duration(),
+		Roots:             roots,
+		DenyAddr:          deny.DeniesAddr,
+		OnChange: func(state delegation.State) {
+			logger.Info("delegation state", slog.String("state", string(state)))
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("credentials: %w", err)
+	}
+	return source, nil
+}
+
+// pendingOf is the device authorization the proxy names in a
+// delegation_pending answer. It is nil outside device mode.
+func pendingOf(source *delegation.Source) func() (delegation.Pending, bool) {
+	if source == nil {
+		return nil
+	}
+	return source.Pending
+}
+
 // tokenExchange builds a source that mints a credential for each request
-// against the zone. It reads the client secret once, so a rotated secret
-// takes effect after restart.
+// against the zone.
 func tokenExchange(cfg *config.Config, deny *policy.DenyList, roots *x509.CertPool) (*exchange.Source, error) {
-	var secret string
-	if cfg.Identity.ClientSecretFile != "" {
-		read, err := credential.ReadSecretFile(cfg.Identity.ClientSecretFile)
-		if err != nil {
-			return nil, fmt.Errorf("credentials: %w", err)
-		}
-		secret = read
+	secret, err := clientSecret(cfg)
+	if err != nil {
+		return nil, err
 	}
 	source, err := exchange.New(exchange.Options{
 		ZoneURL:           cfg.Identity.ZoneURL,
@@ -483,7 +572,7 @@ func (p *process) info() any {
 	if p.credentials != nil {
 		source = p.credentials.Describe()
 	}
-	return map[string]any{
+	report := map[string]any{
 		"version":              version(),
 		"sandbox_id":           p.cfg.Sandbox.ID,
 		"document_digest":      p.cfg.Digest,
@@ -499,6 +588,10 @@ func (p *process) info() any {
 		"cluster_cidrs":        deny.ClusterCIDRs(),
 		"deny_list_exceptions": deny.Exceptions(),
 	}
+	if delegated := p.delegationInfo(); delegated != nil {
+		report["delegation"] = delegated
+	}
+	return report
 }
 
 // dnsInfo is what /info reports about name resolution: whether a resolver
@@ -696,6 +789,9 @@ func (p *process) serve(ctx context.Context) error {
 	}
 	group.Go(func() error { return p.server.Run(ctx, listener) })
 	group.Go(func() error { return p.admin.Run(ctx) })
+	if p.delegation != nil {
+		group.Go(func() error { return p.delegation.Run(ctx) })
+	}
 	group.Go(func() error {
 		<-ctx.Done()
 		// The admin socket stops accepting as the drain starts. Clearing
