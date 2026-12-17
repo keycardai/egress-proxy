@@ -107,7 +107,9 @@ func IssuedFromToken(response *oauth.TokenResponse) Issued {
 	if placedByEndpoint(response.TokenType) {
 		return Issued{Value: response.AccessToken}
 	}
-	return Issued{Value: response.AccessToken, Token: response}
+	copied := *response
+	copied.RefreshToken = ""
+	return Issued{Value: response.AccessToken, Token: &copied}
 }
 
 // placedByEndpoint reports whether a token_type goes where the endpoint

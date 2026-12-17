@@ -568,7 +568,7 @@ func TestTheExchangeRefusesAnUnsafeZone(t *testing.T) {
 			front: func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "/somewhere-else", http.StatusTemporaryRedirect)
 			},
-			wantMessage: "redirected the exchange",
+			wantMessage: "redirected the request",
 		},
 		{
 			name: "the token response is larger than the limit",

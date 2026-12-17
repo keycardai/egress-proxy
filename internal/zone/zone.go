@@ -46,7 +46,7 @@ var (
 	errConfigure = errors.New("configure the zone client")
 	errDenied    = errors.New("the address is on the platform deny list")
 	errCleartext = errors.New("the zone must be https")
-	errRedirect  = errors.New("the zone redirected the exchange")
+	errRedirect  = errors.New("the zone redirected the request")
 	errTooLarge  = errors.New("the zone answered with more than 1 MiB")
 )
 
