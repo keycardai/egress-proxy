@@ -3,6 +3,11 @@
 // that the proxy posts, applies the impersonation rule from the zone policy,
 // and keeps every request for tests to read.
 //
+// It also stands in for a zone in device mode. It answers RFC 8628 device
+// authorization, the device_code and refresh_token grants, and RFC 7009
+// revocation. A test decides a device authorization with Approve and Deny, or
+// with a POST to ApprovePath and DenyPath.
+//
 // It authenticates clients with client_secret_basic or a client assertion, and
 // refuses a request that sends both. It verifies each client assertion with
 // Options.Assertions. It never verifies the substitute-user token, which is
@@ -21,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
 )
@@ -37,6 +43,8 @@ const (
 //nolint:gosec // G101: protocol URNs, not credentials
 const (
 	grantTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
+	grantDeviceCode        = "urn:ietf:params:oauth:grant-type:device_code"
+	grantRefreshToken      = "refresh_token"
 	subjectTypeSubstitute  = "urn:keycard:params:oauth:token-type:substitute-user"
 	assertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 	issuedTypeAccessToken  = "urn:ietf:params:oauth:token-type:access_token"
@@ -83,6 +91,22 @@ type Options struct {
 	// Assertions checks the signature, issuer, audience and expiry of each
 	// client assertion. When it is nil, the server refuses every assertion.
 	Assertions *oidc.IDTokenVerifier
+	// Interval is the least time between two polls of one device code. A poll
+	// that comes sooner gets slow_down. Sub-second and fractional values round
+	// up to whole seconds. The default is 5 seconds.
+	Interval time.Duration
+	// DeviceLifetime is how long a device code stays valid. Sub-second and
+	// fractional values round up to whole seconds. The default is 10 minutes.
+	DeviceLifetime time.Duration
+	// RefusedResources maps a resource to the error that a refresh for it
+	// gets. It models a resource that is not a dependency of the client.
+	RefusedResources map[string]Refusal
+	// RotateRefreshTokens makes every refresh return a new refresh token and
+	// revoke the one it was given.
+	RotateRefreshTokens bool
+	// Now is the clock for device code expiry, poll spacing and token claims.
+	// The default is time.Now.
+	Now func() time.Time
 }
 
 // Token is the token_type, user_id, username and method of a token response.
@@ -94,8 +118,20 @@ type Token struct {
 	Method   json.RawMessage `json:"method,omitempty"`
 }
 
-// Request contains one token request as the server read it.
+// Request contains one request to the token, device authorization or
+// revocation endpoint as the server read it.
 type Request struct {
+	// Path is the endpoint that read the request.
+	Path string
+	// Grant is the grant_type parameter. It is empty outside the token
+	// endpoint.
+	Grant string
+	// Resource is the resource parameter.
+	Resource string
+	// UserCode is the user code of the device authorization that the request
+	// started, polled, refreshed or revoked. It is empty when the request does
+	// not match a known device authorization.
+	UserCode string
 	// Form contains the posted parameters. The client secret uses the
 	// Authorization header, so it is not in this field.
 	Form url.Values
@@ -121,6 +157,10 @@ type Server struct {
 
 	mu       sync.Mutex
 	requests []Request
+	// deviceCodes and userCodes index the same device authorizations.
+	deviceCodes   map[string]*deviceFlow
+	userCodes     map[string]*deviceFlow
+	refreshTokens map[string]refreshGrant
 }
 
 // New builds a server. Mount it on any listener. The server reads its issuer
@@ -129,22 +169,34 @@ func New(opts Options) *Server {
 	if opts.Namespace == "" {
 		opts.Namespace = defaultNamespace
 	}
-	return &Server{opts: opts}
+	opts.Interval = wholeSeconds(opts.Interval, defaultInterval)
+	opts.DeviceLifetime = wholeSeconds(opts.DeviceLifetime, defaultDeviceLifetime)
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	return &Server{
+		opts:          opts,
+		deviceCodes:   map[string]*deviceFlow{},
+		userCodes:     map[string]*deviceFlow{},
+		refreshTokens: map[string]refreshGrant{},
+	}
 }
 
-// Requests returns the token requests in the order that the server read them.
+// Requests returns the requests in the order that the server read them.
 func (s *Server) Requests() []Request {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]Request(nil), s.requests...)
 }
 
-// LogExchanges wraps a server and writes one line per token request it
-// read, in the order the server read them. A test counts the exchanges an
-// allowed request made and reads back which user and resource the zone was
-// asked for.
+// LogExchanges wraps a server and writes one line per request it read, in the
+// order the server read them. A test counts the exchanges an allowed request
+// made and reads back which user and resource the zone was asked for. A
+// device authorization, a device_code or refresh_token grant and a revocation
+// each write a line that starts with "device" and names the user code.
 //
-// The line NEVER holds the issued credential or the client secret.
+// The line NEVER holds an issued credential, a device code, a refresh token
+// or the client secret.
 func LogExchanges(zone *Server, log io.Writer) http.Handler {
 	var mu sync.Mutex
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -153,20 +205,38 @@ func LogExchanges(zone *Server, log io.Writer) http.Handler {
 		seen := len(zone.Requests())
 		zone.ServeHTTP(w, r)
 		for _, request := range zone.Requests()[seen:] {
+			if request.device() {
+				fmt.Fprintf(log, "device path=%s grant=%s client=%s resource=%s user_code=%s error=%q\n",
+					request.Path, request.Grant, request.ClientID, request.Resource, request.UserCode, request.Error)
+				continue
+			}
 			fmt.Fprintf(log, "exchange client=%s actor=%q subject=%s resource=%s error=%q\n",
 				request.ClientID, request.Actor, request.Subject, request.Form.Get("resource"), request.Error)
 		}
 	})
 }
 
-// ServeHTTP routes discovery and token requests. It returns 404 for every
-// other path.
+// device reports whether the request belongs to device mode.
+func (r Request) device() bool {
+	return r.Path != TokenPath || r.Grant == grantDeviceCode || r.Grant == grantRefreshToken
+}
+
+// ServeHTTP routes discovery, the three OAuth endpoints and the control
+// routes. It returns 404 for every other path.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case MetadataPath:
 		s.metadata(w, r)
 	case TokenPath:
 		s.token(w, r)
+	case DevicePath:
+		s.deviceAuthorization(w, r)
+	case RevokePath:
+		s.revoke(w, r)
+	case ApprovePath:
+		s.control(w, r, flowApproved)
+	case DenyPath:
+		s.control(w, r, flowDenied)
 	default:
 		http.NotFound(w, r)
 	}
@@ -179,30 +249,52 @@ func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"issuer":                                issuer,
 		"token_endpoint":                        issuer + TokenPath,
-		"grant_types_supported":                 []string{grantTokenExchange},
+		"device_authorization_endpoint":         issuer + DevicePath,
+		"revocation_endpoint":                   issuer + RevokePath,
+		"grant_types_supported":                 []string{grantTokenExchange, grantDeviceCode, grantRefreshToken},
 		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "private_key_jwt"},
 	})
 }
 
-// token answers the exchange and records every request. A test can confirm
-// that a denied proxy request reached no exchange.
+// token answers a grant and records every request. A test can confirm that a
+// denied proxy request reached no exchange.
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
-	if refusal := requestShape(r); refusal != nil {
+	record, secret, refusal := readRequest(r)
+	if refusal != nil {
 		writeDenial(w, *refusal)
 		return
 	}
+	response, refusal := s.grant(r, &record, secret)
+	s.finish(w, record, response, refusal)
+}
+
+// readRequest reads a form POST to an OAuth endpoint and the client secret
+// that came with it.
+func readRequest(r *http.Request) (Request, string, *denial) {
+	if refusal := requestShape(r); refusal != nil {
+		return Request{}, "", refusal
+	}
 	basicID, basicSecret, hasBasic := r.BasicAuth()
 	record := Request{
+		Path:     r.URL.Path,
+		Resource: r.PostForm.Get("resource"),
 		Form:     r.PostForm,
 		ClientID: r.PostForm.Get("client_id"),
 		HasBasic: hasBasic,
 		Subject:  claimSub(r.PostForm.Get("subject_token")),
 	}
+	if r.URL.Path == TokenPath {
+		record.Grant = r.PostForm.Get("grant_type")
+	}
 	if hasBasic {
 		record.ClientID = basicID
 	}
+	return record, basicSecret, nil
+}
 
-	value, refusal := s.issue(r.Context(), &record, basicSecret)
+// finish records the request and writes the answer. A nil response with no
+// refusal is a 200 with no body.
+func (s *Server) finish(w http.ResponseWriter, record Request, response map[string]any, refusal *denial) {
 	if refusal != nil {
 		record.Error = refusal.Code
 	}
@@ -210,12 +302,41 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	s.requests = append(s.requests, record)
 	s.mu.Unlock()
 
-	if refusal != nil {
+	switch {
+	case refusal != nil:
 		writeDenial(w, *refusal)
-		return
+	case response == nil:
+		w.WriteHeader(http.StatusOK)
+	default:
+		writeJSON(w, http.StatusOK, response)
 	}
-	writeJSON(w, http.StatusOK, s.tokenResponse(record.Form.Get("resource"), value))
 }
+
+// grant authenticates the client and answers the grant that the request
+// names. It sets record.Actor to the subject of a verified assertion.
+func (s *Server) grant(r *http.Request, record *Request, secret string) (map[string]any, *denial) {
+	actor, refusal := s.authenticate(r.Context(), *record, secret)
+	record.Actor = actor
+	if refusal != nil {
+		return nil, refusal
+	}
+	switch record.Grant {
+	case grantDeviceCode:
+		return s.deviceGrant(issuerOf(r), record)
+	case grantRefreshToken:
+		return s.refreshGrant(issuerOf(r), record)
+	default:
+		value, refusal := s.issue(record)
+		if refusal != nil {
+			return nil, refusal
+		}
+		return s.tokenResponse(record.Resource, value), nil
+	}
+}
+
+// fieldExpiresIn is the OAuth response field for token and device code
+// lifetimes in seconds.
+const fieldExpiresIn = "expires_in"
 
 // tokenResponse is the token response for a granted resource.
 func (s *Server) tokenResponse(resource, value string) map[string]any {
@@ -223,7 +344,7 @@ func (s *Server) tokenResponse(resource, value string) map[string]any {
 	response := map[string]any{
 		"access_token":      value,
 		"token_type":        cmp.Or(token.Type, "Bearer"),
-		"expires_in":        expiresIn,
+		fieldExpiresIn:      expiresIn,
 		"issued_token_type": issuedTypeAccessToken,
 	}
 	if token.UserID != "" {
@@ -245,7 +366,7 @@ func requestShape(r *http.Request) *denial {
 		return &denial{
 			status:      http.StatusMethodNotAllowed,
 			Code:        codeInvalidRequest,
-			Description: "the token endpoint takes a POST",
+			Description: "the endpoint takes a POST",
 		}
 	}
 	if err := r.ParseForm(); err != nil {
@@ -258,15 +379,9 @@ func requestShape(r *http.Request) *denial {
 	return nil
 }
 
-// issue checks client authentication, the grant shape, the impersonation rule,
-// and the resource grant before it returns the credential. It sets
-// record.Actor to the subject of a verified assertion.
-func (s *Server) issue(ctx context.Context, record *Request, secret string) (string, *denial) {
-	actor, refusal := s.authenticate(ctx, *record, secret)
-	record.Actor = actor
-	if refusal != nil {
-		return "", refusal
-	}
+// issue checks the grant shape, the impersonation rule and the resource grant
+// of a token exchange before it returns the credential.
+func (s *Server) issue(record *Request) (string, *denial) {
 	if refusal := grantShape(record.Form); refusal != nil {
 		return "", refusal
 	}
@@ -371,7 +486,7 @@ func grantShape(form url.Values) *denial {
 		return &denial{
 			status:      http.StatusBadRequest,
 			Code:        codeUnsupportedGrant,
-			Description: "this server serves the token-exchange grant",
+			Description: "this server serves the token-exchange, device_code and refresh_token grants",
 		}
 	}
 	if form.Get("subject_token_type") != subjectTypeSubstitute {
