@@ -1064,7 +1064,8 @@ func (id *Identity) validate(found *problems) {
 }
 
 // recordIdentityKeys records which delegation keys the raw JSON document wrote
-// under identity, including keys whose YAML value was null.
+// under identity, including keys whose YAML value was null. Matching uses
+// strings.EqualFold to match encoding/json's case-insensitive field lookup.
 func recordIdentityKeys(jsonText []byte, identity *Identity) {
 	if identity == nil {
 		return
@@ -1075,9 +1076,16 @@ func recordIdentityKeys(jsonText []byte, identity *Identity) {
 	if err := json.Unmarshal(jsonText, &root); err != nil {
 		return
 	}
-	_, identity.delegationSet = root.Identity["delegation"]
-	_, identity.impersonateSet = root.Identity["impersonate"]
-	_, identity.deviceCodeSet = root.Identity["device_code"]
+	for key := range root.Identity {
+		switch {
+		case strings.EqualFold(key, "delegation"):
+			identity.delegationSet = true
+		case strings.EqualFold(key, "impersonate"):
+			identity.impersonateSet = true
+		case strings.EqualFold(key, "device_code"):
+			identity.deviceCodeSet = true
+		}
+	}
 }
 
 // defaultIdentityDelegation sets DelegationImpersonation when the document

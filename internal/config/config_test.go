@@ -1127,6 +1127,11 @@ func TestParseRefusesInvalidDelegation(t *testing.T) {
 			want: emptyDelegation,
 		},
 		{
+			name: "a mixed-case null delegation key",
+			doc:  minimal + impersonateOnZoneDoc + "  Delegation:\n",
+			want: emptyDelegation,
+		},
+		{
 			name: "an unknown delegation value",
 			doc:  minimal + impersonateOnZoneDoc + "  delegation: client_credentials\n",
 			want: `identity.delegation must be "impersonation" or "device_code"`,
@@ -1161,6 +1166,11 @@ func TestParseRefusesInvalidDelegation(t *testing.T) {
 		{
 			name: "absent delegation with a null device_code key beside impersonate",
 			doc:  minimal + impersonateOnZoneDoc + "  device_code:\n",
+			want: deviceInImpersonate,
+		},
+		{
+			name: "absent delegation with a mixed-case null device_code key beside impersonate",
+			doc:  minimal + impersonateOnZoneDoc + "  Device_Code:\n",
 			want: deviceInImpersonate,
 		},
 		{
