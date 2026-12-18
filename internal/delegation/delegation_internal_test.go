@@ -203,3 +203,63 @@ func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
 	}
 	assert.Equal(t, int32(1), deviceCalls.Load(), "only one device authorization request reached the zone")
 }
+
+// TestAcquireStopsWhenContextEndsWhileBlocked verifies that a caller blocked
+// inside acquire's select returns context.Canceled when its context ends.
+func TestAcquireStopsWhenContextEndsWhileBlocked(t *testing.T) {
+	t.Parallel()
+	const clientID, clientSecret = "egress-proxy", "client-secret-value"
+	source, err := New(Options{
+		ZoneURL: "https://zone.example", ClientID: clientID, ClientSecret: clientSecret,
+	})
+	require.NoError(t, err)
+
+	// Hold the semaphore so the waiter must enter the blocking select.
+	source.refreshing <- struct{}{}
+	defer func() { <-source.refreshing }()
+
+	blocked := make(chan struct{})
+	source.onAcquireWait = func() { close(blocked) }
+
+	waiterCtx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- source.acquire(waiterCtx) }()
+
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "waiter did not reach acquire's blocking select")
+	}
+	cancel()
+	select {
+	case acquireErr := <-done:
+		require.ErrorIs(t, acquireErr, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "acquire ignored context cancellation while blocked")
+	}
+}
+
+// TestRevokeClearsCache verifies that Revoke clears s.cache even when the
+// zone revocation call is not needed or fails.
+func TestRevokeClearsCache(t *testing.T) {
+	t.Parallel()
+	const clientID, clientSecret = "egress-proxy", "client-secret-value"
+	source, err := New(Options{
+		ZoneURL: "https://zone.example", ClientID: clientID, ClientSecret: clientSecret,
+	})
+	require.NoError(t, err)
+
+	source.mu.Lock()
+	source.state = StateAuthorized
+	source.cache["https://api.example.com"] = token{
+		issued:  credential.Issued{Value: "cached-access-token"},
+		expires: time.Now().Add(time.Hour),
+	}
+	source.mu.Unlock()
+
+	require.NoError(t, source.Revoke(t.Context()))
+	source.mu.Lock()
+	remaining := len(source.cache)
+	source.mu.Unlock()
+	assert.Zero(t, remaining, "Revoke clears every cached access token")
+}

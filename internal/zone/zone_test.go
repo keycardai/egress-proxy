@@ -36,103 +36,107 @@ func writeToken(t *testing.T, content string) string {
 // request shares: redirects, responses over 1 MiB, and cleartext endpoints.
 func TestClientRefusesUnsafeResponses(t *testing.T) {
 	t.Parallel()
+	const oneMiB = 1 << 20
 
-	t.Run("the endpoint redirects", func(t *testing.T) {
-		t.Parallel()
-		var targetReached atomic.Bool
-		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/somewhere-else" {
-				targetReached.Store(true)
-				w.WriteHeader(http.StatusOK)
-				return
+	tests := []struct {
+		name      string
+		cleartext bool
+		handler   func(reached *atomic.Bool) http.HandlerFunc
+		path      string
+		wantErr   string
+		wantBody  int
+		wantReach bool
+	}{
+		{
+			name: "the endpoint redirects",
+			path: "/start",
+			handler: func(reached *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/somewhere-else" {
+						reached.Store(true)
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					http.Redirect(w, r, "/somewhere-else", http.StatusTemporaryRedirect)
+				}
+			},
+			wantErr: "redirected the request",
+		},
+		{
+			name: "the response is at the 1 MiB limit",
+			handler: func(reached *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					reached.Store(true)
+					_, _ = io.WriteString(w, strings.Repeat("a", oneMiB))
+				}
+			},
+			wantBody:  oneMiB,
+			wantReach: true,
+		},
+		{
+			name: "the response is larger than the limit",
+			handler: func(reached *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					reached.Store(true)
+					_, _ = io.WriteString(w, strings.Repeat("a", oneMiB+1))
+				}
+			},
+			wantErr:   "1 MiB",
+			wantReach: true,
+		},
+		{
+			name:      "a cleartext endpoint is never dialed",
+			cleartext: true,
+			path:      "/oauth2/token",
+			handler: func(reached *atomic.Bool) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
+					reached.Store(true)
+					w.WriteHeader(http.StatusOK)
+				}
+			},
+			wantErr: "must be https",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var reached atomic.Bool
+			var server *httptest.Server
+			opts := zone.Options{
+				ZoneURL: "https://zone.example", ClientID: clientID, ClientSecret: clientSecret,
 			}
-			http.Redirect(w, r, "/somewhere-else", http.StatusTemporaryRedirect)
-		}))
-		t.Cleanup(server.Close)
-		roots := x509.NewCertPool()
-		roots.AddCert(server.Certificate())
-
-		client, err := zone.New(zone.Options{
-			ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
-		})
-		require.NoError(t, err, "New")
-
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/start", nil)
-		require.NoError(t, err)
-		resp, err := client.HTTP.Do(req)
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		require.ErrorContains(t, err, "redirected the request")
-		assert.False(t, targetReached.Load(), "the client NEVER follows a redirect")
-	})
-
-	t.Run("the response is larger than the limit", func(t *testing.T) {
-		t.Parallel()
-		const oneMiB = 1 << 20
-		tests := []struct {
-			name    string
-			size    int
-			wantErr string
-		}{
-			{name: "at the limit", size: oneMiB},
-			{name: "one byte past the limit", size: oneMiB + 1, wantErr: "1 MiB"},
-		}
-		for _, tc := range tests {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					_, _ = io.WriteString(w, strings.Repeat("a", tc.size))
-				}))
-				t.Cleanup(server.Close)
+			if tc.cleartext {
+				server = httptest.NewServer(tc.handler(&reached))
+			} else {
+				server = httptest.NewTLSServer(tc.handler(&reached))
 				roots := x509.NewCertPool()
 				roots.AddCert(server.Certificate())
+				opts.ZoneURL = server.URL
+				opts.Roots = roots
+			}
+			t.Cleanup(server.Close)
 
-				client, err := zone.New(zone.Options{
-					ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
-				})
-				require.NoError(t, err, "New")
+			client, err := zone.New(opts)
+			require.NoError(t, err, "New")
 
-				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+tc.path, nil)
+			require.NoError(t, err)
+			resp, err := client.HTTP.Do(req)
+			var body []byte
+			if err == nil {
+				body, err = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
 				require.NoError(t, err)
-				resp, err := client.HTTP.Do(req)
-				require.NoError(t, err)
-				defer func() { _ = resp.Body.Close() }()
-
-				body, readErr := io.ReadAll(resp.Body)
-				if tc.wantErr == "" {
-					require.NoError(t, readErr)
-					assert.Len(t, body, tc.size)
-					return
-				}
-				require.ErrorContains(t, readErr, tc.wantErr)
-			})
-		}
-	})
-
-	t.Run("a cleartext endpoint is never dialed", func(t *testing.T) {
-		t.Parallel()
-		var reached atomic.Bool
-		sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			reached.Store(true)
-			w.WriteHeader(http.StatusOK)
-		}))
-		t.Cleanup(sink.Close)
-
-		client, err := zone.New(zone.Options{
-			ZoneURL: "https://zone.example", ClientID: clientID, ClientSecret: clientSecret,
+				assert.Len(t, body, tc.wantBody)
+			}
+			assert.Equal(t, tc.wantReach, reached.Load(), "handler reached")
 		})
-		require.NoError(t, err, "New")
-
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sink.URL+"/oauth2/token", nil)
-		require.NoError(t, err)
-		resp, err := client.HTTP.Do(req)
-		if resp != nil {
-			_ = resp.Body.Close()
-		}
-		require.ErrorContains(t, err, "must be https")
-		assert.False(t, reached.Load(), "a cleartext endpoint is NEVER dialed")
-	})
+	}
 }
 
 // TestADeniedZoneAddressIsNotDialed checks the deny list on the zone leg. A
