@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/keycardai/egress-proxy/compare/v0.3.1...v0.4.0) (2026-12-18)
+
+
+### Features
+
+* **config:** identity.delegation selects device_code mode (ECO-639) ([#100](https://github.com/keycardai/egress-proxy/issues/100)) ([e94b3aa](https://github.com/keycardai/egress-proxy/commit/e94b3aa0c8862d26343ff0fd59364e7635d2ad36))
+
 ## [0.3.1](https://github.com/keycardai/egress-proxy/compare/v0.3.0...v0.3.1) (2026-12-15)
 
 
