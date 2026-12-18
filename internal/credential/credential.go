@@ -63,6 +63,13 @@ var (
 	// ErrExchangeFailed means that the exchange did not complete. The source
 	// does not know whether the credential would have been granted.
 	ErrExchangeFailed = errors.New("the token exchange failed")
+	// ErrDelegationPending means that the owner has not approved the device
+	// authorization yet. A retry succeeds once the owner approves.
+	ErrDelegationPending = errors.New("the owner has not approved the delegation")
+	// ErrDelegationMissing means that the owner refused the device
+	// authorization, or the grant was revoked. A retry returns the same
+	// answer.
+	ErrDelegationMissing = errors.New("the delegation was refused or revoked")
 )
 
 // Placement is where the proxy writes a credential into a request. It is
@@ -90,6 +97,49 @@ type Issued struct {
 	// Keycard-API-Key or Keycard-Password token has a method. Token is nil
 	// when the credential goes to the endpoint placement.
 	Token *oauth.TokenResponse
+}
+
+// IssuedFromToken is the credential of a token response. For a Bearer token
+// it holds only the access token, which goes where the endpoint placement
+// says. For any other token_type it also holds the response, which says
+// where the credential goes.
+func IssuedFromToken(response *oauth.TokenResponse) Issued {
+	if placedByEndpoint(response.TokenType) {
+		return Issued{Value: response.AccessToken}
+	}
+	copied := *response
+	copied.RefreshToken = ""
+	return Issued{Value: response.AccessToken, Token: &copied}
+}
+
+// placedByEndpoint reports whether a token_type goes where the endpoint
+// placement says. Only Bearer does. The SDK reports a response without
+// token_type as Bearer. RFC 6749 section 5.1 compares token_type without
+// regard to case. The comparison folds ASCII letters only, as the SDK does,
+// so a token_type the SDK refuses never goes to the endpoint placement.
+func placedByEndpoint(tokenType string) bool {
+	return equalFoldASCII(tokenType, oauth.TokenTypeBearer)
+}
+
+// equalFoldASCII reports whether a and b are equal when ASCII letters are
+// compared without regard to case. Every other byte must match exactly.
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		if lowerASCII(a[i]) != lowerASCII(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func lowerASCII(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
 }
 
 // Writer returns a writer that follows the token when Token is set, and
