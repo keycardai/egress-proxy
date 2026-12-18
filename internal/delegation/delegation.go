@@ -462,10 +462,6 @@ func (s *Source) Credential(ctx context.Context, resource string) (credential.Is
 	}
 }
 
-// poll waits for the owner's decision on one device authorization. After a
-// network failure, a 5xx or a 429 it resumes with the interval the failure
-// names. The SDK ends the wait with expired_token once the next poll would
-// start after ExpiresAt.
 // acquire claims the refresh semaphore or stops when ctx ends.
 func (s *Source) acquire(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -487,6 +483,10 @@ func (s *Source) acquire(ctx context.Context) error {
 	}
 }
 
+// poll waits for the owner's decision on one device authorization. After a
+// network failure, a 5xx or a 429 it resumes with the interval the failure
+// names. The SDK ends the wait with expired_token once the next poll would
+// start after ExpiresAt.
 func (s *Source) poll(ctx context.Context, next flow) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
