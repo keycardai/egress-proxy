@@ -441,6 +441,8 @@ func credentialSource(cfg *config.Config, deny *policy.DenyList, roots *x509.Cer
 		return source, nil
 	case config.SourceExchange:
 		return tokenExchange(cfg, deny, roots)
+	case config.SourceDeviceCode:
+		fallthrough
 	default:
 		return nil, fmt.Errorf("%w: %q is not a source this build reads", errCredentials, kind)
 	}

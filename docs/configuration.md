@@ -78,11 +78,14 @@ lists the change under breaking changes in `CHANGELOG.md`.
 
 ### `identity`
 
-The whole section is optional. When it exists, the proxy mints an upstream
-credential for each allowed request with an RFC 8693 token exchange against
-the zone. It impersonates `impersonate.user`. Both this section and
-`credentials.static_file` name a credential source, so the proxy refuses a
-document that contains both.
+The whole section is optional. When it exists, the proxy gets an upstream
+credential from the zone for each allowed request. `delegation` selects the
+mode: `impersonation` or `device_code`. When `delegation` is absent, the mode
+is `impersonation`, where the proxy runs an RFC 8693 token exchange and
+impersonates `impersonate.user`. With `device_code`, the owner approves an
+RFC 8628 device authorization. See "Device delegation" below. Both this
+section and `credentials.static_file` name a credential source, so the proxy
+refuses a document that contains both.
 
 | Key | Variable | Description |
 |---|---|---|
@@ -90,7 +93,10 @@ document that contains both.
 | `client_id` | `EGRESS_PROXY_CLIENT_ID` | The ID of the application credential that the proxy authenticates as. Find it among the application's credentials in the Keycard console. |
 | `workload_token_file` | `EGRESS_PROXY_WORKLOAD_TOKEN_FILE` | The absolute path of the projected ServiceAccount token. The kubelet rewrites the token once it passes 80% of its lifetime, which defaults to one hour, or once it is older than 24 hours, and does not restart the pod. The application reloads the token itself, so the proxy reads the file again for every exchange. See [Launch a Pod using service account token projection](https://kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#launch-a-pod-using-service-account-token-projection). A rewrite revokes nothing. The previous token stays valid until its own `exp`, which is the remaining 20% of its lifetime. The kubelet writes the new token to a timestamped directory and renames the `..data` symlink onto it, so a read never sees a partial write. See [`AtomicWriter.Write`](https://github.com/kubernetes/kubernetes/blob/v1.34.5/pkg/volume/util/atomic_writer.go#L86-L140). A read that fails or finds an empty file denies the request. The file must be a regular file no larger than 64 KiB. The proxy refuses any other kind of file at start-up, because a read of one can block past the exchange budget. |
 | `client_secret_file` | `EGRESS_PROXY_CLIENT_SECRET_FILE` | The absolute path of a file that holds the application credential secret. The proxy reads it once at start-up, so restart the process after a rotation. The file must be readable by its owner alone. The proxy refuses a file with any group or other permission bit. |
-| `impersonate.user` | `EGRESS_PROXY_IMPERSONATE_USER` | The IAM user public ID for each exchange. The ServiceAccount has the same name, so a manifest sets this value from `spec.serviceAccountName`. |
+| `delegation` | | Delegation mode: `impersonation` or `device_code`. Absent means `impersonation`. An empty or null value is refused. |
+| `impersonate.user` | `EGRESS_PROXY_IMPERSONATE_USER` | The IAM user public ID for each exchange. The ServiceAccount has the same name, so a manifest sets this value from `spec.serviceAccountName`. Required when the mode is `impersonation`. Refused when `delegation` is `device_code`. |
+| `device_code` | | Options for `device_code` delegation. Optional and may be absent or empty when `delegation` is `device_code`. Refused when the mode is `impersonation`. |
+| `device_code.approval_url` | | Optional. An absolute https URL with a host and without user information for the owner approval page. |
 
 The document must set exactly one of `workload_token_file` and
 `client_secret_file`. The two mechanisms use different forms of client
@@ -105,6 +111,43 @@ one for the other. Setting `EGRESS_PROXY_CLIENT_SECRET_FILE` against a
 document that already names `workload_token_file` leaves both set, which
 fails validation. To move a document onto the client secret, remove
 `workload_token_file` from the document.
+
+#### Device delegation
+
+```yaml
+identity:
+  zone_url: https://example.keycard.cloud
+  client_id: egress-gate
+  workload_token_file: /run/egress-proxy/oidc-token
+  delegation: device_code
+  device_code:
+    approval_url: https://coordinator.example/projects/p-123/requests
+```
+
+`delegation: device_code` selects device delegation. Validation refuses the
+option block of a mode that `delegation` does not name: a document with
+`device_code` and no `delegation: device_code` fails, and a document with
+`delegation: device_code` and `impersonate` fails. The `device_code` block may
+be absent or empty. Client authentication is the same in both modes.
+
+`delegation` and `device_code` have no flag and no environment variable. The
+document sets them. Setting `EGRESS_PROXY_IMPERSONATE_USER` against a document
+that sets `delegation: device_code` sets `impersonate`, which fails
+validation.
+
+In `device_code` mode the proxy refuses a document with an endpoint on the
+host of `zone_url`. It compares the host names without regard to case, and the
+endpoint's port and scheme do not matter. It compares an internationalized
+zone host in its ASCII form, the `xn--` name the proxy resolves, and refuses
+a zone host that has characters outside ASCII and no such form. An endpoint
+on the zone's host would let the workload run a device authorization of its
+own through the proxy. In `impersonation` mode the proxy accepts such an
+endpoint.
+
+`config.digest` covers the effective delegation mode and
+`device_code.approval_url`, so two sidecars that differ in either never share
+it. An explicit `delegation: impersonation` and an absent `delegation` share
+the same effective mode and the same digest.
 
 A client secret uses `client_secret_basic` and names no ServiceAccount. A zone
 that accepts the secret permits impersonation based on that secret alone. Bind

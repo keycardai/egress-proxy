@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -306,6 +307,33 @@ func TestConfigDigestCoversTheEffectiveSettings(t *testing.T) {
 		},
 		{name: "no identity at all", doc: minimal},
 		{
+			name:    "device_code delegation in place of impersonation",
+			doc:     minimal + bareDeviceDoc,
+			against: minimal + impersonateOnZoneDoc,
+		},
+		{
+			name:     "explicit impersonation matches absent delegation",
+			doc:      minimal + impersonateOnZoneDoc + "  delegation: impersonation\n",
+			against:  minimal + impersonateOnZoneDoc,
+			wantSame: true,
+		},
+		{
+			name:     "an empty device_code mapping matches an absent device_code block",
+			doc:      minimal + emptyDeviceDoc,
+			against:  minimal + bareDeviceDoc,
+			wantSame: true,
+		},
+		{
+			name:    "an approval page",
+			doc:     minimal + deviceDoc + "    approval_url: https://coordinator.example/a\n",
+			against: minimal + bareDeviceDoc,
+		},
+		{
+			name:    "another approval page",
+			doc:     minimal + deviceDoc + "    approval_url: https://coordinator.example/a\n",
+			against: minimal + deviceDoc + "    approval_url: https://coordinator.example/b\n",
+		},
+		{
 			name:      "a credential source, which decides whether an endpoint can be reached",
 			doc:       minimal,
 			against:   minimal,
@@ -375,6 +403,11 @@ func TestDNSHostsAreDerivedFromTheDocument(t *testing.T) {
 			name: "the endpoint hosts and the zone host",
 			doc:  minimal + identityDoc,
 			want: []string{"pypi.org", "z"},
+		},
+		{
+			name: "the endpoint hosts and the zone host in device mode",
+			doc:  minimal + emptyDeviceDoc,
+			want: []string{"pypi.org", "zone.example"},
 		},
 		{
 			name: "a host normalized the way the endpoint list holds it",
@@ -1013,8 +1046,9 @@ func TestParseRefusesInvalidIdentity(t *testing.T) {
 			wantErr: "identity.workload_token_file",
 		},
 		{
-			name:    "identity without a user",
-			doc:     minimal + "identity:\n  zone_url: https://z\n  client_id: c\n  workload_token_file: /t\n",
+			name: "identity without a user",
+			doc: minimal + "identity:\n  zone_url: https://z\n  client_id: c\n  workload_token_file: /t\n" +
+				"  impersonate: {}\n",
 			wantErr: "identity.impersonate.user is empty",
 		},
 		{
@@ -1036,6 +1070,326 @@ func TestParseRefusesInvalidIdentity(t *testing.T) {
 			wantErr: "identity.client_secret_file",
 		},
 	})
+}
+
+// bareDeviceDoc is an identity section that selects device_code delegation
+// with no device_code options block.
+const bareDeviceDoc = "identity:\n  zone_url: https://zone.example\n  client_id: c\n  workload_token_file: /t\n" +
+	"  delegation: device_code\n"
+
+// deviceDoc is bareDeviceDoc ending inside the device_code mapping, so a case
+// appends its own approval_url field.
+const deviceDoc = bareDeviceDoc + "  device_code:\n"
+
+// emptyDeviceDoc is deviceDoc with an empty device_code mapping.
+const emptyDeviceDoc = deviceDoc + "    {}\n"
+
+// impersonateOnZoneDoc is bareDeviceDoc with impersonation in place of
+// device_code delegation.
+const impersonateOnZoneDoc = "identity:\n  zone_url: https://zone.example\n  client_id: c\n" +
+	"  workload_token_file: /t\n  impersonate: {user: u}\n"
+
+// atZone returns an identity section with zoneURL, quoted, in place of the
+// zone of deviceDoc.
+func atZone(identity, zoneURL string) string {
+	return strings.Replace(identity, "https://zone.example", "\""+zoneURL+"\"", 1)
+}
+
+// zoneEndpointDoc is minimal with a second endpoint on the zone host of
+// deviceDoc.
+const zoneEndpointDoc = minimal + "  - url: https://zone.example/oauth\n"
+
+// TestParseRefusesInvalidDelegation pins the exact problem for every
+// delegation setting that validation refuses.
+func TestParseRefusesInvalidDelegation(t *testing.T) {
+	t.Parallel()
+	const (
+		impersonateInDevice = `identity.impersonate cannot be set when identity.delegation is "device_code"`
+		deviceInImpersonate = `identity.device_code cannot be set when identity.delegation is "impersonation"`
+		emptyDelegation     = `identity.delegation is empty; set "impersonation" or "device_code"`
+		zone                = "endpoints[1]: url %q is on the host of identity.zone_url, " +
+			"and identity.delegation device_code keeps the workload away from the zone"
+	)
+	tests := []struct {
+		name      string
+		doc       string
+		overrides config.Overrides
+		want      string
+	}{
+		{
+			name: "an empty delegation value",
+			doc:  minimal + impersonateOnZoneDoc + "  delegation: \"\"\n",
+			want: emptyDelegation,
+		},
+		{
+			name: "a null delegation value",
+			doc:  minimal + impersonateOnZoneDoc + "  delegation:\n",
+			want: emptyDelegation,
+		},
+		{
+			name: "a mixed-case null delegation key",
+			doc:  minimal + impersonateOnZoneDoc + "  Delegation:\n",
+			want: emptyDelegation,
+		},
+		{
+			name: "an unknown delegation value",
+			doc:  minimal + impersonateOnZoneDoc + "  delegation: client_credentials\n",
+			want: `identity.delegation must be "impersonation" or "device_code"`,
+		},
+		{
+			name: "device_code with an impersonate block",
+			doc:  minimal + deviceDoc + "    approval_url: https://coordinator.example/a\n  impersonate: {user: u}\n",
+			want: impersonateInDevice,
+		},
+		{
+			name: "device_code with an empty impersonate mapping",
+			doc:  minimal + emptyDeviceDoc + "  impersonate: {}\n",
+			want: impersonateInDevice,
+		},
+		{
+			name: "device_code with a null impersonate key",
+			doc:  minimal + bareDeviceDoc + "  impersonate:\n",
+			want: impersonateInDevice,
+		},
+		{
+			name:      "device_code in the document and a user from a variable",
+			doc:       minimal + bareDeviceDoc,
+			overrides: config.Overrides{ImpersonateUser: "u"},
+			want:      impersonateInDevice,
+		},
+		{
+			name: "absent delegation with a device_code mapping and no impersonate",
+			doc: minimal + "identity:\n  zone_url: https://zone.example\n  client_id: c\n" +
+				"  workload_token_file: /t\n  device_code: {}\n",
+			want: deviceInImpersonate + "\n  identity.impersonate.user is empty",
+		},
+		{
+			name: "absent delegation with a null device_code key beside impersonate",
+			doc:  minimal + impersonateOnZoneDoc + "  device_code:\n",
+			want: deviceInImpersonate,
+		},
+		{
+			name: "absent delegation with a mixed-case null device_code key beside impersonate",
+			doc:  minimal + impersonateOnZoneDoc + "  Device_Code:\n",
+			want: deviceInImpersonate,
+		},
+		{
+			name: "explicit impersonation with a device_code block",
+			doc:  minimal + impersonateOnZoneDoc + "  delegation: impersonation\n  device_code: {}\n",
+			want: deviceInImpersonate,
+		},
+		{
+			name: "absent delegation with no impersonate block",
+			doc:  minimal + strings.Replace(bareDeviceDoc, "  delegation: device_code\n", "", 1),
+			want: "identity.impersonate.user is empty",
+		},
+		{
+			name: "an http approval page",
+			doc:  minimal + deviceDoc + "    approval_url: http://coordinator.example/a\n",
+			want: "identity.device_code.approval_url must be an absolute https URL",
+		},
+		{
+			name: "a relative approval page",
+			doc:  minimal + deviceDoc + "    approval_url: /projects/p-123/requests\n",
+			want: "identity.device_code.approval_url must be an absolute https URL",
+		},
+		{
+			name: "an approval page without a host",
+			doc:  minimal + deviceDoc + "    approval_url: \"https://:8443/a\"\n",
+			want: "identity.device_code.approval_url must be an absolute https URL",
+		},
+		{
+			name: "an approval page with user information",
+			doc:  minimal + deviceDoc + "    approval_url: https://owner:hunter2@coordinator.example/a\n",
+			want: "identity.device_code.approval_url holds userinfo. It is a page for the owner and never a credential",
+		},
+		{
+			name: "an approval page with user information and no https",
+			doc:  minimal + deviceDoc + "    approval_url: http://owner:hunter2@coordinator.example/a\n",
+			want: "identity.device_code.approval_url holds userinfo. It is a page for the owner and never a credential",
+		},
+		{
+			name: "an opaque approval page with user information",
+			doc:  minimal + deviceDoc + "    approval_url: \"https:owner:hunter2@coordinator.example/a\"\n",
+			want: "identity.device_code.approval_url must be an absolute https URL",
+		},
+		{
+			name: "a single-slash approval page with user information",
+			doc:  minimal + deviceDoc + "    approval_url: \"https:/owner:hunter2@coordinator.example/a\"\n",
+			want: "identity.device_code.approval_url must be an absolute https URL",
+		},
+		{
+			name: "an approval page that does not parse",
+			doc:  minimal + deviceDoc + "    approval_url: \"https://owner:hunter2@coordinator.example:port/a\"\n",
+			want: "identity.device_code.approval_url is not a URL",
+		},
+		{
+			name: "an http zone URL with user information",
+			doc:  minimal + atZone(bareDeviceDoc, "http://user:hunter2@zone.example"),
+			want: "identity.zone_url must be an absolute https URL",
+		},
+		{
+			name: "an opaque zone URL with user information",
+			doc:  minimal + atZone(bareDeviceDoc, "https:user:hunter2@zone.example"),
+			want: "identity.zone_url must be an absolute https URL",
+		},
+		{
+			name: "a zone URL with user information that does not parse",
+			doc:  minimal + atZone(bareDeviceDoc, "https://user:hunter2@zone.example:port"),
+			want: "identity.zone_url is not a URL",
+		},
+		{
+			name: "an endpoint on the zone host",
+			doc:  zoneEndpointDoc + deviceDoc + "    approval_url: https://coordinator.example/a\n",
+			want: fmt.Sprintf(zone, "https://zone.example/oauth"),
+		},
+		{
+			name: "an endpoint on the zone host in another case",
+			doc: zoneEndpointDoc + strings.Replace(deviceDoc, "https://zone.example", "https://ZONE.Example", 1) +
+				"    approval_url: https://coordinator.example/a\n",
+			want: fmt.Sprintf(zone, "https://zone.example/oauth"),
+		},
+		{
+			name: "an endpoint on the zone host and another port",
+			doc: minimal + "  - url: https://zone.example:8443/\n" + deviceDoc +
+				"    approval_url: https://coordinator.example/a\n",
+			want: fmt.Sprintf(zone, "https://zone.example:8443/"),
+		},
+		{
+			name: "a cleartext endpoint on the zone host",
+			doc: minimal + "  - url: http://zone.example/\n" + deviceDoc +
+				"    approval_url: https://coordinator.example/a\n",
+			want: fmt.Sprintf(zone, "http://zone.example/"),
+		},
+		{
+			name: "an endpoint on a zone host written with a port and a trailing dot",
+			doc: zoneEndpointDoc + strings.Replace(deviceDoc, "https://zone.example", "https://zone.example.:8443", 1) +
+				"    approval_url: https://coordinator.example/a\n",
+			want: fmt.Sprintf(zone, "https://zone.example/oauth"),
+		},
+		{
+			name: "an endpoint on a zone host written with two trailing dots",
+			doc: zoneEndpointDoc + strings.Replace(deviceDoc, "https://zone.example", "https://zone.example..", 1) +
+				"    approval_url: https://coordinator.example/a\n",
+			want: fmt.Sprintf(zone, "https://zone.example/oauth"),
+		},
+		{
+			// The client resolves the zone at its ASCII name, which is the
+			// only form an endpoint host can take.
+			name: "an endpoint on the ASCII form of an internationalized zone host",
+			doc: minimal + "  - url: https://xn--bcher-kva.example/\n" +
+				atZone(bareDeviceDoc, "https://B\u00dcCHER.example"),
+			want: fmt.Sprintf(zone, "https://xn--bcher-kva.example/"),
+		},
+		{
+			name: "an endpoint on the name a zone host in fullwidth letters maps to",
+			doc:  zoneEndpointDoc + atZone(bareDeviceDoc, "https://\uff5a\uff4f\uff4e\uff45.example"),
+			want: fmt.Sprintf(zone, "https://zone.example/oauth"),
+		},
+		{
+			name: "an internationalized zone host with no ASCII form",
+			doc:  minimal + atZone(bareDeviceDoc, "https://b\u00fccher-.example"),
+			want: "identity.zone_url host is not a DNS name, " +
+				"and identity.delegation device_code must know the host to keep the workload away from it",
+		},
+		{
+			name: "an internationalized zone host with userinfo and no ASCII form",
+			doc:  minimal + atZone(bareDeviceDoc, "https://user:secret@b\u00fccher-.example"),
+			want: "identity.zone_url holds userinfo. It is an issuer and never a credential\n" +
+				"  identity.zone_url host is not a DNS name, " +
+				"and identity.delegation device_code must know the host to keep the workload away from it",
+		},
+		{
+			name: "a device_code zone URL with only a port",
+			doc:  minimal + atZone(bareDeviceDoc, "https://:443"),
+			want: "identity.zone_url must be an absolute https URL",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Parse([]byte(tc.doc), tc.overrides)
+			require.EqualError(t, err, "invalid configuration:\n  "+tc.want, "Parse:\n%s", tc.doc)
+		})
+	}
+}
+
+// TestParseReadsTheDelegationMode pins the mode a valid identity selects and
+// what the parsed form holds for the other mode.
+func TestParseReadsTheDelegationMode(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name            string
+		doc             string
+		wantDelegation  config.DelegationMode
+		wantDeviceCode  *config.DeviceCode
+		wantImpersonate *config.Impersonate
+	}{
+		{
+			name:           "device_code without a device_code block",
+			doc:            minimal + bareDeviceDoc,
+			wantDelegation: config.DelegationDeviceCode,
+		},
+		{
+			name:           "an empty device_code mapping",
+			doc:            minimal + emptyDeviceDoc,
+			wantDelegation: config.DelegationDeviceCode,
+			wantDeviceCode: &config.DeviceCode{},
+		},
+		{
+			name:           "a device_code mapping with an approval page",
+			doc:            minimal + deviceDoc + "    approval_url: https://coordinator.example/projects/p-123/requests\n",
+			wantDelegation: config.DelegationDeviceCode,
+			wantDeviceCode: &config.DeviceCode{ApprovalURL: "https://coordinator.example/projects/p-123/requests"},
+		},
+		{
+			name:           "an approval page with a port, a query and a fragment",
+			doc:            minimal + deviceDoc + "    approval_url: \"https://coordinator.example:8443/a?p=1#top\"\n",
+			wantDelegation: config.DelegationDeviceCode,
+			wantDeviceCode: &config.DeviceCode{ApprovalURL: "https://coordinator.example:8443/a?p=1#top"},
+		},
+		{
+			name:           "device_code delegation with an endpoint on a host under the zone host",
+			doc:            minimal + "  - url: https://api.zone.example/\n" + bareDeviceDoc,
+			wantDelegation: config.DelegationDeviceCode,
+		},
+		{
+			name:            "impersonation with absent delegation",
+			doc:             minimal + impersonateOnZoneDoc,
+			wantDelegation:  config.DelegationImpersonation,
+			wantImpersonate: &config.Impersonate{User: "u"},
+		},
+		{
+			name:            "impersonation with explicit delegation",
+			doc:             minimal + impersonateOnZoneDoc + "  delegation: impersonation\n",
+			wantDelegation:  config.DelegationImpersonation,
+			wantImpersonate: &config.Impersonate{User: "u"},
+		},
+		{
+			name: "impersonation with an internationalized zone host and an endpoint on its ASCII form",
+			doc: minimal + "  - url: https://xn--bcher-kva.example/\n" +
+				atZone(impersonateOnZoneDoc, "https://b\u00fccher.example"),
+			wantDelegation:  config.DelegationImpersonation,
+			wantImpersonate: &config.Impersonate{User: "u"},
+		},
+		{
+			name:            "impersonation with an endpoint on the zone host",
+			doc:             zoneEndpointDoc + impersonateOnZoneDoc,
+			wantDelegation:  config.DelegationImpersonation,
+			wantImpersonate: &config.Impersonate{User: "u"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := config.Parse([]byte(tc.doc), config.Overrides{})
+			require.NoError(t, err, "Parse:\n%s", tc.doc)
+			require.NotNil(t, cfg.Identity, "identity")
+			assert.Equal(t, tc.wantDelegation, cfg.Identity.Delegation, "identity.delegation")
+			assert.Equal(t, tc.wantDeviceCode, cfg.Identity.DeviceCode, "identity.device_code")
+			assert.Equal(t, tc.wantImpersonate, cfg.Identity.Impersonate, "identity.impersonate")
+		})
+	}
 }
 
 // secretDoc is the identity section that authenticates with a client secret.
@@ -1060,6 +1414,7 @@ func TestCredentialSourceNamesTheSourceInForce(t *testing.T) {
 		},
 		{name: "an exchange on workload identity", doc: minimal + identityDoc, want: config.SourceExchange},
 		{name: "an exchange on a client secret", doc: minimal + secretDoc, want: config.SourceExchange},
+		{name: "device_code delegation", doc: minimal + bareDeviceDoc, want: config.SourceDeviceCode},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1147,4 +1502,53 @@ func TestEveryEarlierExampleStillParses(t *testing.T) {
 			assert.NotEmpty(t, cfg.Endpoints, "the example names at least one endpoint")
 		})
 	}
+}
+
+// TestParseOmitsEndpointURLFromProblems pins that endpoint URL parse and shape
+// errors name endpoints[i].url without echoing the URL or any embedded
+// credentials.
+func TestParseOmitsEndpointURLFromProblems(t *testing.T) {
+	t.Parallel()
+	const header = "version: 1\nsandbox:\n  id: sbx-1\nendpoints:\n  - url: "
+	tests := []struct {
+		name string
+		doc  string
+		want string
+	}{
+		{
+			name: "url with userinfo password",
+			doc:  header + "https://u:hunter2@pypi.org/x\n",
+			want: "endpoints[0].url must not hold userinfo, a query or a fragment",
+		},
+		{
+			name: "malformed url with userinfo password",
+			doc:  header + "https://u:hunter2@pypi.org/a%zz\n",
+			want: "endpoints[0].url is not a URL",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Parse([]byte(tc.doc), config.Overrides{})
+			require.EqualError(t, err, "invalid configuration:\n  "+tc.want, "Parse:\n%s", tc.doc)
+			assert.NotContains(t, err.Error(), "hunter2", "error must not echo credentials")
+		})
+	}
+}
+
+// TestAnImpersonateDocumentKeepsItsConfigDigest pins config.digest for a
+// compat document that selects impersonation, so changes to Identity do not
+// shift the digest of existing impersonation documents.
+func TestAnImpersonateDocumentKeepsItsConfigDigest(t *testing.T) {
+	t.Parallel()
+	cfg, err := config.Load(filepath.Join("testdata", "compat", "connect-allowlist.yaml"), config.Overrides{})
+	require.NoError(t, err, "Load")
+	require.NotNil(t, cfg.Identity, "identity")
+	require.NotNil(t, cfg.Identity.Impersonate, "identity.impersonate")
+	assert.Equal(
+		t,
+		"sha256:3dce06ad0821ccd1306422d1fbc4ec5e6aee1fcf89d303e0d842acfe30d7af0d",
+		cfg.ConfigDigest,
+		"config.digest",
+	)
 }

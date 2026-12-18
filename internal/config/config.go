@@ -21,8 +21,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gowebpki/jcs"
+	"golang.org/x/net/idna"
 	"sigs.k8s.io/yaml"
 
 	"github.com/keycardai/egress-proxy/internal/ca"
@@ -106,6 +108,10 @@ const (
 // maxPort is the highest TCP port an endpoint can name.
 const maxPort = 65535
 
+// schemeHTTPS is the scheme of the zone, an approval page and an endpoint
+// that can hold a credential.
+const schemeHTTPS = "https"
+
 // Document is the configuration document as written.
 type Document struct {
 	Version  int       `json:"version"`
@@ -148,6 +154,19 @@ const (
 	// SourceExchange mints a credential for each request with a token exchange
 	// against identity.zone_url.
 	SourceExchange CredentialSourceKind = "exchange"
+	// SourceDeviceCode selects device_code delegation against identity.zone_url.
+	SourceDeviceCode CredentialSourceKind = "device_code"
+)
+
+// DelegationMode names how the proxy gets an upstream credential from the zone.
+type DelegationMode string
+
+const (
+	// DelegationImpersonation runs an RFC 8693 token exchange for
+	// identity.impersonate.user.
+	DelegationImpersonation DelegationMode = "impersonation"
+	// DelegationDeviceCode selects RFC 8628 device authorization delegation.
+	DelegationDeviceCode DelegationMode = "device_code"
 )
 
 // CredentialSource names the effective source. Validation requires that only
@@ -156,6 +175,8 @@ func (c *Config) CredentialSource() CredentialSourceKind {
 	switch {
 	case c.Credentials.StaticFile != "":
 		return SourceStaticFile
+	case c.Identity != nil && c.Identity.Delegation == DelegationDeviceCode:
+		return SourceDeviceCode
 	case c.Identity != nil:
 		return SourceExchange
 	default:
@@ -170,24 +191,49 @@ type Sandbox struct {
 
 // Identity is the principal that identifies this proxy workload. It is the
 // authority with which the egress proxy authenticates with a Keycard zone and
-// performs a token exchange on the impersonated user's behalf.
+// gets a credential on a user's behalf.
 // Exactly one of WorkloadTokenFile and ClientSecretFile authenticates the
-// exchange. A workload token lets the zone read a ServiceAccount subject. A
+// proxy. A workload token lets the zone read a ServiceAccount subject. A
 // client secret gives the zone no ServiceAccount subject.
+// Delegation selects the delegation mode: impersonation or device_code.
+// Absent means impersonation.
 type Identity struct {
 	ZoneURL           string `json:"zone_url"`
 	ClientID          string `json:"client_id"`
 	WorkloadTokenFile string `json:"workload_token_file"`
 	// ClientSecretFile holds the application credential secret. The proxy
 	// never writes the secret to the document, a flag, or a variable.
-	ClientSecretFile string      `json:"client_secret_file"`
-	Impersonate      Impersonate `json:"impersonate"`
+	ClientSecretFile string `json:"client_secret_file"`
+	// Delegation selects the delegation mode: impersonation or device_code.
+	// Absent means impersonation.
+	//
+	// NEVER give Delegation a flag or a variable. The document sets the mode.
+	Delegation DelegationMode `json:"delegation,omitempty"`
+	// Impersonate holds the options for impersonation.
+	Impersonate *Impersonate `json:"impersonate,omitempty"`
+	// DeviceCode holds the options for device_code delegation.
+	DeviceCode *DeviceCode `json:"device_code,omitempty"`
+
+	// delegationSet, impersonateSet, and deviceCodeSet record that the raw
+	// document wrote those keys, including with a YAML null value.
+	delegationSet  bool
+	impersonateSet bool
+	deviceCodeSet  bool
 }
 
 // Impersonate identifies the user subject this proxy impersonates in every
 // Keycard token exchange.
 type Impersonate struct {
 	User string `json:"user"`
+}
+
+// DeviceCode holds the options for device_code delegation.
+//
+// NEVER give a DeviceCode field a flag or a variable. The document sets the
+// mode.
+type DeviceCode struct {
+	// ApprovalURL is an optional https page for the owner.
+	ApprovalURL string `json:"approval_url"`
 }
 
 // Listen is where the egress proxy process accepts connections.
@@ -339,6 +385,7 @@ type endpointURL struct {
 
 // The reasons an endpoint URL is refused before its parts are checked.
 var (
+	errEndpointNotURL   = errors.New("is not a URL")
 	errEndpointNotHTTPS = errors.New("must be an absolute http or https URL")
 	errEndpointExtras   = errors.New("must not hold userinfo, a query or a fragment")
 	errEndpointPort     = errors.New("must name a port between 1 and 65535")
@@ -351,7 +398,7 @@ func parseEndpointURL(raw string) (endpointURL, error) {
 	raw = strings.TrimSpace(raw)
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return endpointURL{}, fmt.Errorf("is not a URL: %w", err)
+		return endpointURL{}, errEndpointNotURL
 	}
 	if err = endpointURLShape(parsed); err != nil {
 		return endpointURL{}, err
@@ -389,7 +436,7 @@ func endpointURLShape(parsed *url.URL) error {
 // cannot name.
 func schemePort(scheme string) int {
 	switch scheme {
-	case "https":
+	case schemeHTTPS:
 		return DefaultEndpointPort
 	case "http":
 		return cleartextEndpointPort
@@ -565,6 +612,9 @@ func Parse(data []byte, overrides Overrides) (*Config, error) {
 	var doc Document
 	if decErr := decoder.Decode(&doc); decErr != nil {
 		return nil, fmt.Errorf("%w: %w", errInvalid, decErr)
+	}
+	if err = recordIdentityKeys(jsonText, doc.Identity); err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalid, err)
 	}
 	cfg := &Config{Document: doc, Digest: "sha256:" + hex.EncodeToString(sum[:])}
 	cfg.applyOverrides(overrides)
@@ -746,7 +796,7 @@ func (c *Config) digestDecisionInputs() (string, error) {
 		Endpoints:          canonicalEndpoints(c.Endpoints),
 		ClusterCIDRs:       canonicalPrefixes(c.ClusterCIDRs),
 		DenyListExceptions: canonicalPrefixes(c.DenyListExceptions),
-		Identity:           c.Identity,
+		Identity:           canonicalIdentity(c.Identity),
 		UpstreamCAFiles:    canonicalFiles(c.TLS.UpstreamCAFiles),
 		CredentialSource:   credentialSource{Kind: c.CredentialSource(), StaticFile: c.Credentials.StaticFile},
 		DenyList:           policy.CompiledDigest(),
@@ -767,6 +817,7 @@ func (c *Config) digestDecisionInputs() (string, error) {
 }
 
 func (c *Config) applyDefaults() {
+	defaultIdentityDelegation(c.Identity)
 	defaultString(&c.Listen.Connect, DefaultConnect)
 	defaultString(&c.Listen.Admin, DefaultAdmin)
 	defaultString(&c.Netsetup.Receipt, netsetup.DefaultReceiptPath)
@@ -839,7 +890,7 @@ func (c *Config) applyOverrides(overrides Overrides) {
 	override("identity.client_secret_file", overrides.ClientSecretFile != "",
 		func() { c.Identity.ClientSecretFile = overrides.ClientSecretFile })
 	override("identity.impersonate.user", overrides.ImpersonateUser != "",
-		func() { c.Identity.Impersonate.User = overrides.ImpersonateUser })
+		func() { c.Identity.Impersonate = &Impersonate{User: overrides.ImpersonateUser} })
 	override("listen.connect", overrides.Connect != "", func() { c.Listen.Connect = overrides.Connect })
 	override("listen.transparent_port", overrides.TransparentPortSet || overrides.TransparentPort != 0,
 		func() { c.Listen.TransparentPort = overrides.TransparentPort })
@@ -896,6 +947,7 @@ func (c *Config) validate() error {
 	if c.Identity != nil {
 		c.Identity.validate(&found)
 	}
+	c.validateZoneEndpoints(&found)
 	c.validateProcess(&found)
 	c.validateCredentials(&found)
 	c.validatePolicy(&found)
@@ -996,9 +1048,9 @@ func (id *Identity) validate(found *problems) {
 	zone, err := url.Parse(id.ZoneURL)
 	switch {
 	case err != nil:
-		found.addf("identity.zone_url %q is not a URL: %v", id.ZoneURL, err)
-	case zone.Scheme != "https" || zone.Host == "":
-		found.addf("identity.zone_url %q must be an absolute https URL", id.ZoneURL)
+		found.addf("identity.zone_url is not a URL")
+	case zone.Scheme != schemeHTTPS || zone.Hostname() == "":
+		found.addf("identity.zone_url must be an absolute https URL")
 	case zone.User != nil:
 		found.addf("identity.zone_url holds userinfo. It is an issuer and never a credential")
 	}
@@ -1006,9 +1058,149 @@ func (id *Identity) validate(found *problems) {
 		found.addf("identity.client_id is empty")
 	}
 	id.validateClientAuth(found)
-	if strings.TrimSpace(id.Impersonate.User) == "" {
+	id.validateDelegation(found)
+}
+
+// recordIdentityKeys records which delegation keys the raw JSON document wrote
+// under identity, including keys whose YAML value was null. Matching uses
+// strings.EqualFold to match encoding/json's case-insensitive field lookup.
+func recordIdentityKeys(jsonText []byte, identity *Identity) error {
+	if identity == nil {
+		return nil
+	}
+	var root struct {
+		Identity map[string]json.RawMessage `json:"identity"`
+	}
+	if err := json.Unmarshal(jsonText, &root); err != nil {
+		return fmt.Errorf("inspect identity keys: %w", err)
+	}
+	for key := range root.Identity {
+		switch {
+		case strings.EqualFold(key, "delegation"):
+			identity.delegationSet = true
+		case strings.EqualFold(key, "impersonate"):
+			identity.impersonateSet = true
+		case strings.EqualFold(key, "device_code"):
+			identity.deviceCodeSet = true
+		}
+	}
+	return nil
+}
+
+// defaultIdentityDelegation sets DelegationImpersonation when the document
+// omitted identity.delegation.
+func defaultIdentityDelegation(identity *Identity) {
+	if identity != nil && !identity.delegationSet && identity.Delegation == "" {
+		identity.Delegation = DelegationImpersonation
+	}
+}
+
+// canonicalIdentity normalizes Identity for config.digest so equivalent
+// configurations share a digest. Impersonation omits delegation so earlier
+// impersonation documents keep their digest, and device_code omits an empty
+// device_code block so an absent block and an empty mapping digest the same.
+func canonicalIdentity(id *Identity) *Identity {
+	if id == nil {
+		return nil
+	}
+	out := *id
+	if out.Delegation == DelegationImpersonation {
+		out.Delegation = ""
+	}
+	if out.DeviceCode != nil && out.DeviceCode.ApprovalURL == "" {
+		out.DeviceCode = nil
+	}
+	return &out
+}
+
+// validateDelegation requires a known delegation mode and refuses the option
+// block of any other mode.
+func (id *Identity) validateDelegation(found *problems) {
+	switch id.Delegation {
+	case DelegationImpersonation:
+		id.validateImpersonation(found)
+	case DelegationDeviceCode:
+		id.validateDeviceCode(found)
+	case "":
+		found.addf("identity.delegation is empty; set %q or %q", DelegationImpersonation, DelegationDeviceCode)
+	default:
+		found.addf("identity.delegation must be %q or %q", DelegationImpersonation, DelegationDeviceCode)
+	}
+}
+
+func (id *Identity) validateImpersonation(found *problems) {
+	if id.DeviceCode != nil || id.deviceCodeSet {
+		found.addf("identity.device_code cannot be set when identity.delegation is %q", DelegationImpersonation)
+	}
+	if id.Impersonate == nil || strings.TrimSpace(id.Impersonate.User) == "" {
 		found.addf("identity.impersonate.user is empty")
 	}
+}
+
+func (id *Identity) validateDeviceCode(found *problems) {
+	if id.Impersonate != nil || id.impersonateSet {
+		found.addf("identity.impersonate cannot be set when identity.delegation is %q", DelegationDeviceCode)
+	}
+	if id.DeviceCode != nil {
+		id.DeviceCode.validate(found)
+	}
+}
+
+// validate checks approval_url. Problems never quote approval_url because a
+// malformed URL can hold userinfo.
+func (d *DeviceCode) validate(found *problems) {
+	if d.ApprovalURL == "" {
+		return
+	}
+	approval, err := url.Parse(d.ApprovalURL)
+	switch {
+	case err != nil:
+		found.addf("identity.device_code.approval_url is not a URL")
+	case approval.User != nil:
+		found.addf("identity.device_code.approval_url holds userinfo. It is a page for the owner and never a credential")
+	case approval.Scheme != schemeHTTPS || approval.Hostname() == "":
+		found.addf("identity.device_code.approval_url must be an absolute https URL")
+	}
+}
+
+// validateZoneEndpoints refuses an endpoint on the zone's host in device_code
+// mode, on any port. Through such an endpoint the workload can run a device
+// authorization of its own and show the owner its user code.
+func (c *Config) validateZoneEndpoints(found *problems) {
+	if c.Identity == nil || c.Identity.Delegation != DelegationDeviceCode {
+		return
+	}
+	zone, err := url.Parse(c.Identity.ZoneURL)
+	if err != nil || zone.Hostname() == "" {
+		return
+	}
+	host, ok := dialedHost(zone.Hostname())
+	if !ok {
+		found.addf("identity.zone_url host is not a DNS name, " +
+			"and identity.delegation device_code must know the host to keep the workload away from it")
+		return
+	}
+	for i, endpoint := range c.Endpoints {
+		if policy.NormalizeHost(endpoint.Host) == host {
+			found.addf("endpoints[%d]: url %q is on the host of identity.zone_url, "+
+				"and identity.delegation device_code keeps the workload away from the zone", i, endpoint.URL)
+		}
+	}
+}
+
+// dialedHost renders the name an HTTP client resolves for a URL host, matching
+// the normalized endpoint host form. The client resolves an internationalized
+// name in its ASCII form (RFC 5891 section 5). It returns false for a non-ASCII
+// name that cannot convert to ASCII.
+func dialedHost(host string) (string, bool) {
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil {
+		if strings.ContainsFunc(host, func(r rune) bool { return r >= utf8.RuneSelf }) {
+			return "", false
+		}
+		ascii = host
+	}
+	return policy.NormalizeHost(strings.TrimRight(ascii, ".")), true
 }
 
 // validateClientAuth requires exactly one client authentication mechanism.
@@ -1033,7 +1225,7 @@ func (id *Identity) validateClientAuth(found *problems) {
 func (e Endpoint) validate(i int, found *problems) {
 	parsed, err := parseEndpointURL(e.URL)
 	if err != nil {
-		found.addf("endpoints[%d]: url %q %v", i, e.URL, err)
+		found.addf("endpoints[%d].url %v", i, err)
 		return
 	}
 	// The proxy forwards nothing cleartext, so a credential on an http
