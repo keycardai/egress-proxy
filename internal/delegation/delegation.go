@@ -70,8 +70,14 @@ func knownOAuthCode(code string) string {
 // zoneErrorText describes a zone failure using only our own wording, known
 // OAuth error codes, and HTTP status codes. It omits zone-controlled
 // error_description text, unknown codes, and URLs so echoed secrets cannot
-// reach Status.Error or returned errors.
+// reach Status.Error or returned errors. A zone guard comes first because the
+// SDK can wrap it in an OAuthError with code invalid_response.
 func zoneErrorText(err error) string {
+	for _, guard := range []error{zone.ErrCleartext, zone.ErrRedirect, zone.ErrTooLarge, zone.ErrDenied} {
+		if errors.Is(err, guard) {
+			return guard.Error()
+		}
+	}
 	if zoneErr, ok := errors.AsType[*oauth.OAuthError](err); ok {
 		code := knownOAuthCode(zoneErr.ErrorCode)
 		if zoneErr.Status > 0 {
@@ -82,19 +88,42 @@ func zoneErrorText(err error) string {
 	if httpErr, ok := errors.AsType[*oauth.HTTPError](err); ok && httpErr.Status > 0 {
 		return fmt.Sprintf("zone returned HTTP %d", httpErr.Status)
 	}
-	for _, guard := range []error{zone.ErrCleartext, zone.ErrRedirect, zone.ErrTooLarge, zone.ErrDenied} {
-		if errors.Is(err, guard) {
-			return guard.Error()
+	for _, failure := range zoneFailures() {
+		if failure.match(err) {
+			return failure.text
 		}
 	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return "zone request timed out"
-	case errors.Is(err, context.Canceled):
-		return "zone request cancelled"
-	default:
-		return "zone request failed"
+	return "zone request failed"
+}
+
+// zoneFailure is a fixed phrase for the zone failures that match.
+type zoneFailure struct {
+	match func(error) bool
+	text  string
+}
+
+// zoneFailures names the other zone failures in order of precedence. The SDK
+// messages of these errors can quote a URL from the zone metadata, so the text
+// is a fixed phrase of our own. NEVER return the message of an SDK error.
+func zoneFailures() []zoneFailure {
+	return []zoneFailure{
+		{func(err error) bool { return errors.Is(err, context.DeadlineExceeded) }, "zone request timed out"},
+		{func(err error) bool { return errors.Is(err, context.Canceled) }, "zone request cancelled"},
+		{isType[*oauth.IssuerMismatchError], "the zone metadata names another issuer"},
+		{isType[*oauth.InvalidMetadataError], "the zone metadata does not decode"},
+		// The SDK returns a ConfigurationError at request time when the metadata
+		// omits an endpoint or names one it does not accept.
+		{isType[*oauth.ConfigurationError], "the zone metadata does not name a usable endpoint"},
+		{isType[*oauth.WorkloadIdentityRuntimeError], "the workload token is not usable"},
+		{isType[*oauth.DeviceAuthorizationDiscoveryError], "zone discovery failed"},
+		{isType[*oauth.TokenEndpointDiscoveryError], "zone discovery failed"},
 	}
+}
+
+// isType reports whether err or an error it wraps is a T.
+func isType[T error](err error) bool {
+	_, ok := errors.AsType[T](err)
+	return ok
 }
 
 // defaultPollInterval is the RFC 8628 section 3.2 default when a device
@@ -302,6 +331,8 @@ func New(opts Options) (*Source, error) {
 	return source, nil
 }
 
+// trackingClock wraps the device clock and records each wait that the SDK's
+// poll loop starts, so Pending().Interval follows slow_down and backoff.
 type trackingClock struct {
 	base   oauth.DeviceClock
 	record func(time.Duration)
