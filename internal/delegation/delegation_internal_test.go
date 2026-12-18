@@ -54,7 +54,7 @@ func TestSettleSavesRefreshTokenAfterRevoke(t *testing.T) {
 	// Simulate an approved poll whose context was cancelled by Revoke.
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	source.settle(cancelled, flow{generation: 0}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
+	source.settle(cancelled, &flow{}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
 	assert.Equal(t, StateRevoked, source.Status().State, "revoked stays terminal")
 
 	require.NoError(t, source.Revoke(t.Context()))
@@ -62,8 +62,8 @@ func TestSettleSavesRefreshTokenAfterRevoke(t *testing.T) {
 }
 
 // TestRevokeWaitsForPollToSettle verifies that Revoke waits for an active poll
-// to finish settling before reading unrevokedToken, so a token parked by settle
-// is revoked by that same Revoke call.
+// to finish settling before it reads the refresh token, so a token that settle
+// keeps is revoked by that same Revoke call.
 func TestRevokeWaitsForPollToSettle(t *testing.T) {
 	t.Parallel()
 	const clientID, clientSecret = "egress-proxy", "client-secret-value"
@@ -89,12 +89,15 @@ func TestRevokeWaitsForPollToSettle(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// The flow stands in for one that Run serves, so the test controls when
+	// the poll finishes.
 	pollDone := make(chan struct{})
 	pollCancelled := make(chan struct{})
+	polled := &flow{ready: make(chan struct{}), done: pollDone, cancel: func() { close(pollCancelled) }}
 	source.mu.Lock()
 	source.state = StatePending
-	source.stopPoll = func() { close(pollCancelled) }
-	source.pollDone = pollDone
+	source.flow = polled
+	source.running = polled
 	source.mu.Unlock()
 
 	revokeDone := make(chan error, 1)
@@ -108,7 +111,7 @@ func TestRevokeWaitsForPollToSettle(t *testing.T) {
 
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	source.settle(cancelled, flow{generation: 0}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
+	source.settle(cancelled, &flow{}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
 	close(pollDone)
 
 	select {
@@ -157,8 +160,11 @@ func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
 		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
 	})
 	require.NoError(t, err)
-	waiting := make(chan struct{}, callers)
-	source.onStartWait = func() { waiting <- struct{}{} }
+	waiting := make(chan struct{}, callers+1)
+	source.onWait = func() { waiting <- struct{}{} }
+	runCtx, stopRun := context.WithCancel(t.Context())
+	defer stopRun()
+	go func() { _ = source.Run(runCtx) }()
 
 	errs := make([]error, callers)
 	var group sync.WaitGroup
@@ -172,7 +178,7 @@ func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
 	for i := 1; i < callers; i++ {
 		group.Go(func() { _, errs[i] = source.Credential(t.Context(), resource) })
 	}
-	for range callers - 1 {
+	for range callers {
 		select {
 		case <-waiting:
 		case <-time.After(5 * time.Second):
@@ -205,41 +211,6 @@ func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
 		require.ErrorIs(t, callErr, credential.ErrExchangeFailed, "caller %d", i)
 	}
 	assert.Equal(t, int32(1), deviceCalls.Load(), "only one device authorization request reached the zone")
-}
-
-// TestAcquireStopsWhenContextEndsWhileBlocked verifies that a caller blocked
-// inside acquire's select returns context.Canceled when its context ends.
-func TestAcquireStopsWhenContextEndsWhileBlocked(t *testing.T) {
-	t.Parallel()
-	const clientID, clientSecret = "egress-proxy", "client-secret-value"
-	source, err := New(Options{
-		ZoneURL: "https://zone.example", ClientID: clientID, ClientSecret: clientSecret,
-	})
-	require.NoError(t, err)
-
-	// Hold the semaphore so the waiter must enter the blocking select.
-	source.refreshing <- struct{}{}
-	defer func() { <-source.refreshing }()
-
-	blocked := make(chan struct{})
-	source.onAcquireWait = func() { close(blocked) }
-
-	waiterCtx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() { done <- source.acquire(waiterCtx) }()
-
-	select {
-	case <-blocked:
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "waiter did not reach acquire's blocking select")
-	}
-	cancel()
-	select {
-	case acquireErr := <-done:
-		require.ErrorIs(t, acquireErr, context.Canceled)
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "acquire ignored context cancellation while blocked")
-	}
 }
 
 // TestRevokeClearsCache checks that Revoke drops every cached access token

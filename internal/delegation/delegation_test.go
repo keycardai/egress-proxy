@@ -118,6 +118,8 @@ type setup struct {
 	approvalURL string
 	timeout     time.Duration
 	denyAddr    func(netip.Addr) bool
+	// onChange, when set, runs in OnChange before the state goes to changes.
+	onChange func(delegation.State)
 }
 
 func newHarness(t *testing.T, cfg setup) *harness {
@@ -145,7 +147,12 @@ func newHarness(t *testing.T, cfg setup) *harness {
 		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret,
 		ApprovalURL: cfg.approvalURL, Timeout: cfg.timeout, Roots: roots, Clock: h.clock,
 		DenyAddr: cfg.denyAddr,
-		OnChange: func(state delegation.State) { h.changes <- state },
+		OnChange: func(state delegation.State) {
+			if cfg.onChange != nil {
+				cfg.onChange(state)
+			}
+			h.changes <- state
+		},
 	})
 	require.NoError(t, err, "New")
 	h.source = source
@@ -692,8 +699,8 @@ func TestPendingNamesTheApprovalPage(t *testing.T) {
 }
 
 // TestThePollResumesAfterATransientFailure drops the first poll connection so
-// the SDK doubles the poll interval, then verifies Pending().Interval and that
-// the resumed poll runs at exactly the doubled wait.
+// the SDK doubles the poll interval, then verifies that the resumed poll runs
+// at exactly the doubled wait.
 func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	t.Parallel()
 	var failed sync.Once
@@ -727,10 +734,6 @@ func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	assert.Equal(t, delegation.StatePending, status.State)
 	assert.NotEmpty(t, status.Error, "the last error names the failed poll")
 
-	pending, ok := h.source.Pending()
-	require.True(t, ok, "Pending after transient poll failure")
-	assert.Equal(t, 2*interval, pending.Interval, "Pending().Interval reflects the doubled wait")
-
 	require.NoError(t, h.zone.Approve(status.UserCode))
 	// Advancing by one original interval must not fire the resumed poll yet.
 	h.clock.advance(interval)
@@ -741,36 +744,6 @@ func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	h.entered(delegation.StateAuthorized)
 	assert.Empty(t, h.source.Status().Error)
 	assert.Equal(t, 1, h.count(""), "device authorizations")
-}
-
-// TestPendingIntervalReflectsSlowDown checks that a slow_down answer from the
-// zone increases both the clock wait and Pending().Interval by 5 seconds.
-func TestPendingIntervalReflectsSlowDown(t *testing.T) {
-	t.Parallel()
-	var slowed sync.Once
-	h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Path != fakeas.TokenPath {
-			return false
-		}
-		answer := false
-		slowed.Do(func() { answer = true })
-		if !answer {
-			return false
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"slow_down"}`))
-		return true
-	}})
-	h.pending()
-	h.clock.advance(interval)
-	slowedWait := h.polling()
-	wantInterval := interval + 5*time.Second
-	assert.Equal(t, wantInterval, slowedWait, "poll after slow_down waits interval+5s")
-
-	pending, ok := h.source.Pending()
-	require.True(t, ok, "Pending after slow_down")
-	assert.Equal(t, wantInterval, pending.Interval, "Pending().Interval reflects slow_down")
 }
 
 // echo answers path with a refusal whose code is code and whose description
@@ -1181,13 +1154,108 @@ func TestRevokeStopsCachedTokensWhileARefreshRuns(t *testing.T) {
 		require.FailNow(t, "Revoke did not finish")
 	}
 
-	// storeRefresh replaces unrevokedToken with the rotated token before
-	// releasing the semaphore, so Revoke sends the rotated token to the zone.
+	// storeRefresh keeps the rotated token before it releases the semaphore,
+	// so Revoke sends the rotated token to the zone.
 	gotRevoked, _ := revokedToken.Load().(string)
 	oldToken, _ := sentRefreshToken.Load().(string)
 	rotated := h.lastRefreshToken()
 	require.NotEqual(t, oldToken, rotated, "the refresh for other rotated the refresh token")
 	assert.Equal(t, rotated, gotRevoked, "Revoke sent the refresh token the in-flight refresh rotated to")
+}
+
+// TestARefreshWaitingBehindAnotherStopsWithItsContext holds one refresh at
+// the zone, so a second refresh waits for it. Cancelling the second caller
+// must end its wait while the first refresh still runs.
+func TestARefreshWaitingBehindAnotherStopsWithItsContext(t *testing.T) {
+	t.Parallel()
+	refreshArrived := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var holdOnce sync.Once
+	h := newHarness(t, setup{front: func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == fakeas.TokenPath && r.ParseForm() == nil && r.PostForm.Get("resource") == other {
+			holdOnce.Do(func() {
+				close(refreshArrived)
+				<-releaseRefresh
+			})
+		}
+		return false
+	}})
+	h.authorized()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := h.credential(other)
+		firstDone <- err
+	}()
+	select {
+	case <-refreshArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the first refresh did not reach the zone")
+	}
+	defer func() {
+		close(releaseRefresh)
+		require.NoError(t, <-firstDone, "the first refresh")
+		assert.Equal(t, 1, h.count(grantRefresh), "refreshes that reached the zone")
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := h.source.Credential(ctx, resource)
+		secondDone <- err
+	}()
+	cancel()
+	select {
+	case err := <-secondDone:
+		require.ErrorIs(t, err, credential.ErrExchangeFailed)
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the waiting refresh ignored its context")
+	}
+}
+
+// TestOnChangeCanCallTheSource has the callback read the source on every
+// change. The source calls OnChange without its lock held, so each call
+// returns and the callback sees the states in order. The calls that change
+// the state run in a goroutine so a deadlock fails the test instead of
+// hanging it.
+func TestOnChangeCanCallTheSource(t *testing.T) {
+	t.Parallel()
+	var h *harness
+	reads := make(chan delegation.State, 16)
+	h = newHarness(t, setup{onChange: func(delegation.State) {
+		_, _ = h.source.Pending()
+		reads <- h.source.Status().State
+	}})
+	within := func(name string, call func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- call() }()
+		select {
+		case err := <-done:
+			require.NoError(t, err, name)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the source deadlocked when OnChange called it", name)
+		}
+	}
+
+	within("Authorize", func() error { return h.source.Authorize(t.Context()) })
+	h.entered(delegation.StatePending)
+	h.polling()
+	require.NoError(t, h.zone.Approve(h.source.Status().UserCode), "approve")
+	h.clock.advance(interval)
+	h.entered(delegation.StateAuthorized)
+	within("Revoke", func() error { return h.source.Revoke(t.Context()) })
+	h.entered(delegation.StateRevoked)
+
+	close(reads)
+	var seen []delegation.State
+	for state := range reads {
+		seen = append(seen, state)
+	}
+	assert.Equal(t, []delegation.State{
+		delegation.StatePending, delegation.StateAuthorized, delegation.StateRevoked,
+	}, seen, "the state Status reports inside each OnChange call")
 }
 
 // TestStartDropsAuthorizationAfterRevoke holds RequestDeviceAuthorization at
@@ -1217,10 +1285,14 @@ func TestStartDropsAuthorizationAfterRevoke(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "device authorization did not reach the zone")
 	}
+	defer close(releaseDevice)
+	// The source is pending while the zone holds the request.
+	h.entered(delegation.StatePending)
+	_, ok := h.source.Pending()
+	assert.False(t, ok, "Pending before the zone answers")
 
 	require.NoError(t, h.source.Revoke(t.Context()))
 	h.entered(delegation.StateRevoked)
-	close(releaseDevice)
 
 	select {
 	case err := <-credDone:
