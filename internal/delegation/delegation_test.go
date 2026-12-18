@@ -1010,9 +1010,9 @@ func TestRevokeRetriesUntilTheZoneAccepts(t *testing.T) {
 }
 
 // TestRevokeStopsCachedTokensWhileARefreshRuns verifies that Revoke transitions
-// to StateRevoked immediately without waiting for an in-flight refresh, so no
-// cached tokens are served meanwhile, and that a waiting refresh caller stops
-// when its context is cancelled.
+// to StateRevoked immediately without waiting for an in-flight refresh, refuses
+// cached tokens meanwhile, and sends the rotated refresh token returned by the
+// in-flight refresh to the zone.
 func TestRevokeStopsCachedTokensWhileARefreshRuns(t *testing.T) {
 	t.Parallel()
 	refreshArrived := make(chan struct{})
