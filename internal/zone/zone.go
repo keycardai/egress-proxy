@@ -44,10 +44,14 @@ const (
 
 var (
 	errConfigure = errors.New("configure the zone client")
-	errDenied    = errors.New("the address is on the platform deny list")
-	errCleartext = errors.New("the zone must be https")
-	errRedirect  = errors.New("the zone redirected the request")
-	errTooLarge  = errors.New("the zone answered with more than 1 MiB")
+	// ErrDenied reports that a resolved zone address is on the platform deny list.
+	ErrDenied = errors.New("the address is on the platform deny list")
+	// ErrCleartext reports that a zone URL or discovered endpoint is not https.
+	ErrCleartext = errors.New("the zone must be https")
+	// ErrRedirect reports that the zone answered with an HTTP redirect.
+	ErrRedirect = errors.New("the zone redirected the request")
+	// ErrTooLarge reports that a zone response exceeded the 1 MiB limit.
+	ErrTooLarge = errors.New("the zone answered with more than 1 MiB")
 )
 
 // Options configures a Client. Exactly one of WorkloadTokenFile and
@@ -110,7 +114,7 @@ func New(opts Options) (*Client, error) {
 			// Discovery names the endpoints. A redirect away from one would
 			// move client authentication to another host.
 			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-				return fmt.Errorf("%w to %s", errRedirect, req.URL.Redacted())
+				return fmt.Errorf("%w to %s", ErrRedirect, req.URL.Redacted())
 			},
 		},
 		Application: application,
@@ -128,7 +132,7 @@ func (o Options) checkZoneURL() error {
 		return fmt.Errorf("%w: identity.zone_url does not parse: %w", errConfigure, err)
 	}
 	if parsed.Scheme != schemeHTTPS {
-		return fmt.Errorf("%w: %w, not %q", errConfigure, errCleartext, o.ZoneURL)
+		return fmt.Errorf("%w: %w, not %q", errConfigure, ErrCleartext, o.ZoneURL)
 	}
 	return nil
 }
@@ -190,7 +194,7 @@ func (o Options) transport() *http.Transport {
 			}
 			addrPort, err := netip.ParseAddrPort(address)
 			if err != nil || denyAddr(addrPort.Addr()) {
-				return fmt.Errorf("%w: %s", errDenied, address)
+				return fmt.Errorf("%w: %s", ErrDenied, address)
 			}
 			return nil
 		},
@@ -212,7 +216,7 @@ type guard struct {
 
 func (g guard) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme != schemeHTTPS {
-		return nil, fmt.Errorf("%w: %s", errCleartext, req.URL.Redacted())
+		return nil, fmt.Errorf("%w: %s", ErrCleartext, req.URL.Redacted())
 	}
 	response, err := g.base.RoundTrip(req)
 	if err != nil {
@@ -232,7 +236,7 @@ type limitedBody struct {
 
 func (b *limitedBody) Read(buf []byte) (int, error) {
 	if b.left < 0 {
-		return 0, errTooLarge
+		return 0, ErrTooLarge
 	}
 	if int64(len(buf)) > b.left+1 {
 		buf = buf[:b.left+1]
@@ -240,7 +244,7 @@ func (b *limitedBody) Read(buf []byte) (int, error) {
 	read, err := b.body.Read(buf)
 	b.left -= int64(read)
 	if b.left < 0 {
-		return 0, errTooLarge
+		return 0, ErrTooLarge
 	}
 	if err != nil {
 		//nolint:wrapcheck // io.EOF must stay unwrapped so a reader stops
