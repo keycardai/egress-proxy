@@ -1,5 +1,5 @@
-// Package admin serves health, readiness and process information over a
-// Unix socket.
+// Package admin serves health, readiness, process information and the
+// device delegation controls over a Unix socket.
 //
 // The admin surface is NEVER a TCP port, loopback included, because the proxy
 // may share the pod's network namespace with the workload it governs. In such a
@@ -22,6 +22,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/keycardai/egress-proxy/internal/delegation"
 )
 
 const (
@@ -44,7 +46,8 @@ const (
 
 var errSocketPath = errors.New("admin: socket path refused")
 
-// Server answers /healthz, /readyz and /info on a Unix socket.
+// Server answers /healthz, /readyz, /info and the /delegation routes on a
+// Unix socket.
 type Server struct {
 	path     string
 	listener net.Listener
@@ -64,8 +67,24 @@ type Options struct {
 	// serving yet. A nil Ready answers 503, because the kubelet releases a
 	// workload on a 200.
 	Ready func() error
+	// Delegation serves the /delegation routes. A nil Delegation answers
+	// 404 on each of them.
+	Delegation Delegation
 	// Logger discards when nil.
 	Logger *slog.Logger
+}
+
+// Delegation is the device delegation the /delegation routes control.
+type Delegation interface {
+	// Status reports the state and the device authorization that waits. It
+	// never holds a device code or a token.
+	Status() delegation.Status
+	// Authorize starts a device authorization. It returns
+	// delegation.ErrConflict in a state that cannot start one.
+	Authorize(ctx context.Context) error
+	// Revoke drops the grant and then tells the zone. It returns the zone's
+	// failure.
+	Revoke(ctx context.Context) error
 }
 
 // New creates the socket at opts.Path and serves the routes opts describes.
@@ -107,7 +126,8 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 }
 
 // routes builds the admin surface. /healthz says the process is alive,
-// /readyz says it is serving, and /info reports what it enforces.
+// /readyz says it is serving, and /info reports what it enforces. The
+// /delegation routes exist in device mode alone.
 func routes(opts Options) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -129,12 +149,53 @@ func routes(opts Options) *http.ServeMux {
 			writeText(w, http.StatusServiceUnavailable, "no info is configured\n")
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		encoder := json.NewEncoder(w)
-		encoder.SetIndent("", "  ")
-		_ = encoder.Encode(opts.Info())
+		writeJSON(w, http.StatusOK, opts.Info())
 	})
+	if opts.Delegation != nil {
+		delegationRoutes(mux, opts.Delegation)
+	}
 	return mux
+}
+
+// delegationRoutes adds the device delegation controls. Every answer but a
+// failure is the status, so a caller reads the user code from the answer to
+// the authorization it started.
+//
+// A revocation outlives the caller. Revoke drops the tokens before it calls
+// the zone, so a call that stops when the caller hangs up leaves a grant the
+// zone still honours and no token to revoke it with. Revoke bounds the call.
+func delegationRoutes(mux *http.ServeMux, source Delegation) {
+	mux.HandleFunc("GET /delegation", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, source.Status())
+	})
+	mux.HandleFunc("POST /delegation/authorize", func(w http.ResponseWriter, r *http.Request) {
+		switch err := source.Authorize(r.Context()); {
+		case err == nil:
+			writeJSON(w, http.StatusAccepted, source.Status())
+		case errors.Is(err, delegation.ErrConflict):
+			writeText(w, http.StatusConflict, err.Error()+"\n")
+		default:
+			writeText(w, http.StatusBadGateway, err.Error()+"\n")
+		}
+	})
+	mux.HandleFunc("POST /delegation/revoke", func(w http.ResponseWriter, r *http.Request) {
+		if err := source.Revoke(context.WithoutCancel(r.Context())); err != nil {
+			writeText(w, http.StatusBadGateway, err.Error()+"\n")
+			return
+		}
+		writeJSON(w, http.StatusOK, source.Status())
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	encoded, err := json.MarshalIndent(body, "", "  ")
+	if err != nil {
+		writeText(w, http.StatusInternalServerError, "the answer has no JSON form\n")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(append(encoded, '\n'))
 }
 
 func writeText(w http.ResponseWriter, status int, body string) {

@@ -43,6 +43,7 @@ import (
 	"github.com/keycardai/egress-proxy/internal/audit"
 	"github.com/keycardai/egress-proxy/internal/ca"
 	"github.com/keycardai/egress-proxy/internal/credential"
+	"github.com/keycardai/egress-proxy/internal/delegation"
 	"github.com/keycardai/egress-proxy/internal/policy"
 )
 
@@ -98,6 +99,10 @@ type Options struct {
 	// Credentials supplies the credential an endpoint names. A nil source
 	// denies every such endpoint with credential_unavailable.
 	Credentials credential.Source
+	// Pending describes the device authorization that waits for the owner,
+	// for the delegation_pending answer. It reports false when none waits.
+	// A nil Pending answers without an approval page.
+	Pending func() (delegation.Pending, bool)
 	// Logger records the request path. A nil logger discards.
 	Logger *slog.Logger
 	// MaxConnections caps simultaneous connections on the listener. Zero
