@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 
 	"github.com/keycardai/egress-proxy/internal/credential"
 	"github.com/keycardai/egress-proxy/internal/delegation"
+	"github.com/keycardai/egress-proxy/internal/zone"
 	"github.com/keycardai/egress-proxy/test/fakeas"
 )
 
@@ -104,6 +107,8 @@ type harness struct {
 	mu sync.Mutex
 	// secrets holds every device code and token the zone issued.
 	secrets []string
+	// refreshTokens holds every refresh token the zone issued, in order.
+	refreshTokens []string
 }
 
 type setup struct {
@@ -112,6 +117,7 @@ type setup struct {
 	front       func(w http.ResponseWriter, r *http.Request) bool
 	approvalURL string
 	timeout     time.Duration
+	denyAddr    func(netip.Addr) bool
 }
 
 func newHarness(t *testing.T, cfg setup) *harness {
@@ -138,6 +144,7 @@ func newHarness(t *testing.T, cfg setup) *harness {
 	source, err := delegation.New(delegation.Options{
 		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret,
 		ApprovalURL: cfg.approvalURL, Timeout: cfg.timeout, Roots: roots, Clock: h.clock,
+		DenyAddr: cfg.denyAddr,
 		OnChange: func(state delegation.State) { h.changes <- state },
 	})
 	require.NoError(t, err, "New")
@@ -170,12 +177,23 @@ func (h *harness) remember(body []byte) {
 			h.secrets = append(h.secrets, secret)
 		}
 	}
+	if response.RefreshToken != "" {
+		h.refreshTokens = append(h.refreshTokens, response.RefreshToken)
+	}
 }
 
 func (h *harness) issued() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]string(nil), h.secrets...)
+}
+
+// lastRefreshToken is the refresh token the zone issued most recently.
+func (h *harness) lastRefreshToken() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	require.NotEmpty(h.t, h.refreshTokens, "refresh tokens the zone issued")
+	return h.refreshTokens[len(h.refreshTokens)-1]
 }
 
 // count is the number of requests the fixture answered for a grant. An empty
@@ -758,18 +776,27 @@ func TestPendingIntervalReflectsSlowDown(t *testing.T) {
 // echo answers path with a refusal whose code is code and whose description
 // is the secret form parameter the request sent.
 func echo(path, parameter, code string) func(http.ResponseWriter, *http.Request) bool {
+	return refuse(path, parameter, func(secret string) map[string]string {
+		return map[string]string{"error": code, "error_description": "refused " + secret}
+	})
+}
+
+// refuse answers path with a 400 and the body that refusal builds from the
+// secret form parameter the request sent. A refresh is refused only for other,
+// so a refresh for resource still fills the cache.
+func refuse(
+	path, parameter string, refusal func(secret string) map[string]string,
+) func(http.ResponseWriter, *http.Request) bool {
 	return func(w http.ResponseWriter, r *http.Request) bool {
 		if r.URL.Path != path || r.ParseForm() != nil || r.PostForm.Get(parameter) == "" {
 			return false
 		}
-		if path == fakeas.TokenPath && r.PostForm.Get("resource") != other {
+		if parameter == "refresh_token" && r.PostForm.Get("resource") != other {
 			return false
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error": code, "error_description": "refused " + r.PostForm.Get(parameter),
-		})
+		_ = json.NewEncoder(w).Encode(refusal(r.PostForm.Get(parameter)))
 		return true
 	}
 }
@@ -896,6 +923,78 @@ func TestAPollErrorHidesTheDeviceCode(t *testing.T) {
 			encoded, err := json.Marshal(status)
 			require.NoError(t, err)
 			assert.NotContains(t, string(encoded)+h.source.Describe()+fmt.Sprintf("%+v %#v", h.source, status), code)
+		})
+	}
+}
+
+// TestAnUnknownErrorCodeHidesTheSecret has the zone answer with the secret
+// the request sent as the error code itself. The code is not a standard OAuth
+// code, so the source names it unknown and the secret appears nowhere.
+func TestAnUnknownErrorCodeHidesTheSecret(t *testing.T) {
+	t.Parallel()
+	asCode := func(secret string) map[string]string { return map[string]string{"error": secret} }
+	tests := []struct {
+		name      string
+		parameter string
+		// act drives the request the zone refuses and returns its error, or
+		// nil when the request returns none.
+		act       func(h *harness) error
+		wantErr   string
+		wantState delegation.State
+		wantLast  string
+	}{
+		{
+			name:      "refresh echoes the refresh token",
+			parameter: "refresh_token",
+			act: func(h *harness) error {
+				h.authorized()
+				_, err := h.credential(other)
+				require.ErrorIs(h.t, err, credential.ErrExchangeFailed)
+				return err
+			},
+			wantErr:   credential.ErrExchangeFailed.Error() + ": oauth error unknown (HTTP 400)",
+			wantState: delegation.StateAuthorized,
+		},
+		{
+			name:      "poll echoes the device code",
+			parameter: "device_code",
+			act: func(h *harness) error {
+				h.pending()
+				h.clock.advance(interval)
+				h.entered(delegation.StateDenied)
+				return nil
+			},
+			wantState: delegation.StateDenied,
+			wantLast:  "oauth error unknown (HTTP 400)",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, setup{front: refuse(fakeas.TokenPath, tc.parameter, asCode)})
+			err := tc.act(h)
+
+			status := h.source.Status()
+			assert.Equal(t, tc.wantState, status.State)
+			assert.Equal(t, tc.wantLast, status.Error, "Status().Error")
+			encoded, jsonErr := json.Marshal(status)
+			require.NoError(t, jsonErr)
+			var log bytes.Buffer
+			slog.New(slog.NewJSONHandler(&log, nil)).Info("delegation", "source", h.source, "status", status)
+			seen := []string{status.Error, string(encoded), log.String(), fmt.Sprintf("%+v %#v", h.source, status)}
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Equal(t, tc.wantErr, err.Error())
+				seen = append(seen, err.Error(), fmt.Sprintf("%+v %#v", err, err))
+			}
+
+			secrets := h.issued()
+			require.NotEmpty(t, secrets, "device codes and tokens the zone issued")
+			for _, text := range seen {
+				for _, secret := range secrets {
+					assert.NotContains(t, text, secret)
+				}
+			}
 		})
 	}
 }
@@ -1086,8 +1185,9 @@ func TestRevokeStopsCachedTokensWhileARefreshRuns(t *testing.T) {
 	// releasing the semaphore, so Revoke sends the rotated token to the zone.
 	gotRevoked, _ := revokedToken.Load().(string)
 	oldToken, _ := sentRefreshToken.Load().(string)
-	require.NotEmpty(t, gotRevoked, "Revoke sent a token to the zone")
-	assert.NotEqual(t, oldToken, gotRevoked, "Revoke sent the rotated refresh token, not the pre-rotation one")
+	rotated := h.lastRefreshToken()
+	require.NotEqual(t, oldToken, rotated, "the refresh for other rotated the refresh token")
+	assert.Equal(t, rotated, gotRevoked, "Revoke sent the refresh token the in-flight refresh rotated to")
 }
 
 // TestStartDropsAuthorizationAfterRevoke holds RequestDeviceAuthorization at
@@ -1266,15 +1366,19 @@ func TestDiscoveryEndpointsMustBeHTTPS(t *testing.T) {
 			},
 		},
 		{
-			// oauth.RevokeToken checks for HTTPS before calling the zone HTTP
-			// client, so this row verifies the combined end-to-end refusal.
+			// The SDK refuses a cleartext revocation endpoint before the zone
+			// client dials. The row checks that the source names that refusal
+			// and that the cleartext sink is never dialed.
 			name:     "revocation_endpoint",
 			override: "revocation_endpoint",
 			exercise: func(t *testing.T, h *harness) {
 				t.Helper()
 				h.authorized()
 				err := h.source.Revoke(t.Context())
+				const want = "the zone metadata does not name a usable endpoint"
 				require.ErrorContains(t, err, "revoke the grant at the zone")
+				assert.Equal(t, "revoke the grant at the zone: "+want, err.Error())
+				assert.Equal(t, want, h.source.Status().Error)
 			},
 		},
 	}
@@ -1314,6 +1418,134 @@ func TestDiscoveryEndpointsMustBeHTTPS(t *testing.T) {
 
 			tc.exercise(t, h)
 			assert.False(t, dialed.Load(), "cleartext %s is NEVER dialed", tc.override)
+		})
+	}
+}
+
+// TestZoneFailuresNameAFixedPhrase sends a request to a zone that fails in one
+// way per row. A row starts a device authorization, or refreshes for other when
+// refresh is set. The zone guards and the SDK errors can quote a URL, so the
+// returned error and Status().Error must be our own phrase and nothing more.
+func TestZoneFailuresNameAFixedPhrase(t *testing.T) {
+	t.Parallel()
+	const oneMiB = 1 << 20
+	metadata := func(body func(issuer string) string) func(http.ResponseWriter, *http.Request) bool {
+		return func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != fakeas.MetadataPath {
+				return false
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body("https://"+r.Host))
+			return true
+		}
+	}
+	tests := []struct {
+		name     string
+		front    func(w http.ResponseWriter, r *http.Request) bool
+		denyAddr func(netip.Addr) bool
+		refresh  bool
+		want     string
+	}{
+		{
+			name: "the zone redirects the device authorization",
+			front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != fakeas.DevicePath {
+					return false
+				}
+				http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+				return true
+			},
+			want: zone.ErrRedirect.Error(),
+		},
+		{
+			name: "the zone answers the device authorization with more than 1 MiB",
+			front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != fakeas.DevicePath {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, strings.Repeat("a", oneMiB+1))
+				return true
+			},
+			want: zone.ErrTooLarge.Error(),
+		},
+		{
+			// The SDK wraps the guard in an OAuthError with code
+			// invalid_response, so the guard must take precedence.
+			name: "the zone answers a refresh with more than 1 MiB",
+			front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != fakeas.TokenPath || r.ParseForm() != nil || r.PostForm.Get("resource") != other {
+					return false
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, strings.Repeat("a", oneMiB+1))
+				return true
+			},
+			refresh: true,
+			want:    zone.ErrTooLarge.Error(),
+		},
+		{
+			name:     "the zone resolves to a denied address",
+			denyAddr: func(addr netip.Addr) bool { return addr.IsLoopback() },
+			want:     zone.ErrDenied.Error(),
+		},
+		{
+			name: "the metadata names another issuer",
+			front: metadata(func(string) string {
+				return `{"issuer":"https://other.example","token_endpoint":"https://other.example/token"}`
+			}),
+			want: "the zone metadata names another issuer",
+		},
+		{
+			name:  "the metadata does not decode",
+			front: metadata(func(string) string { return `not json` }),
+			want:  "the zone metadata does not decode",
+		},
+		{
+			name: "the metadata omits the device authorization endpoint",
+			front: metadata(func(issuer string) string {
+				return fmt.Sprintf(`{"issuer":%q,"token_endpoint":%q}`, issuer, issuer+fakeas.TokenPath)
+			}),
+			want: "the zone metadata does not name a usable endpoint",
+		},
+		{
+			name: "discovery fails in transit",
+			front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != fakeas.MetadataPath {
+					return false
+				}
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+				return true
+			},
+			want: "zone discovery failed",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, setup{front: tc.front, denyAddr: tc.denyAddr})
+			var err error
+			if tc.refresh {
+				// A refresh failure other than invalid_grant leaves the state
+				// and Status().Error alone.
+				h.authorized()
+				_, err = h.credential(other)
+				require.ErrorIs(t, err, credential.ErrExchangeFailed)
+				assert.Equal(t, credential.ErrExchangeFailed.Error()+": "+tc.want, err.Error())
+				assert.Equal(t, delegation.Status{State: delegation.StateAuthorized}, h.source.Status())
+			} else {
+				err = h.source.Authorize(t.Context())
+				require.Error(t, err, "Authorize")
+				assert.Equal(t, "request a device authorization: "+tc.want, err.Error())
+				assert.Equal(t, delegation.Status{State: delegation.StateUnauthorized, Error: tc.want}, h.source.Status())
+			}
+			for _, text := range []string{err.Error(), h.source.Status().Error} {
+				assert.NotContains(t, text, "://", "a URL")
+				assert.NotContains(t, text, "127.0.0.1", "the zone address")
+			}
 		})
 	}
 }
