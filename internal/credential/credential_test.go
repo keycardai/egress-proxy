@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/keycardai/go-sdk/oauth"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -438,4 +439,20 @@ func TestRedact(t *testing.T) {
 			assert.Equal(t, tc.want, credential.Redact(tc.text, forms), "Redact")
 		})
 	}
+}
+
+func TestIssuedFromTokenClearsRefreshToken(t *testing.T) {
+	t.Parallel()
+	const refresh = "live-refresh-token"
+	original := &oauth.TokenResponse{
+		AccessToken:  "access-value",
+		TokenType:    "Basic",
+		UserID:       basicUser,
+		RefreshToken: refresh,
+	}
+	issued := credential.IssuedFromToken(original)
+	require.NotNil(t, issued.Token, "non-Bearer token keeps the response copy")
+	assert.NotSame(t, original, issued.Token, "cached copy is distinct from the caller response")
+	assert.Empty(t, issued.Token.RefreshToken, "cached copy drops the refresh token")
+	assert.Equal(t, refresh, original.RefreshToken, "caller response is unchanged")
 }
