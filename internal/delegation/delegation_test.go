@@ -1163,6 +1163,159 @@ func TestRevokeStopsCachedTokensWhileARefreshRuns(t *testing.T) {
 	assert.Equal(t, rotated, gotRevoked, "Revoke sent the refresh token the in-flight refresh rotated to")
 }
 
+// TestRevokeLetsAPollInFlightFinish holds a poll's answer at the zone while
+// Revoke runs. When the owner has approved, the zone has issued the tokens
+// before the answer, and Revoke must revoke the refresh token in it. In the
+// other rows the poll stops at its next wait. It must not send another request
+// or record a failure.
+func TestRevokeLetsAPollInFlightFinish(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		approve bool
+		// status, when set, replaces the zone's answer.
+		status int
+	}{
+		{name: "the zone issued the tokens", approve: true},
+		{name: "the zone answers authorization_pending"},
+		{name: "the zone fails the poll", status: http.StatusServiceUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pollArrived := make(chan struct{})
+			releasePoll := make(chan struct{})
+			var revokedToken atomic.Value
+			revokedToken.Store("")
+			var h *harness
+			h = newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == fakeas.RevokePath && r.ParseForm() == nil {
+					revokedToken.Store(r.PostForm.Get("token"))
+					return false
+				}
+				if r.URL.Path != fakeas.TokenPath || r.ParseForm() != nil || r.PostForm.Get("grant_type") != grantDevice {
+					return false
+				}
+				recorder := httptest.NewRecorder()
+				h.zone.ServeHTTP(recorder, r)
+				h.remember(recorder.Body.Bytes())
+				close(pollArrived)
+				<-releasePoll
+				if tc.status != 0 {
+					w.WriteHeader(tc.status)
+					return true
+				}
+				maps.Copy(w.Header(), recorder.Header())
+				w.WriteHeader(recorder.Code)
+				_, _ = w.Write(recorder.Body.Bytes())
+				return true
+			}})
+			h.pending()
+			if tc.approve {
+				require.NoError(t, h.zone.Approve(h.source.Status().UserCode), "approve")
+			}
+			h.clock.advance(interval)
+			select {
+			case <-pollArrived:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the poll did not reach the zone")
+			}
+
+			revokeDone := make(chan error, 1)
+			go func() { revokeDone <- h.source.Revoke(t.Context()) }()
+			h.entered(delegation.StateRevoked)
+			close(releasePoll)
+			select {
+			case err := <-revokeDone:
+				require.NoError(t, err, "Revoke")
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "Revoke did not finish")
+			}
+
+			want := ""
+			if tc.approve {
+				want = h.lastRefreshToken()
+			}
+			assert.Equal(t, want, revokedToken.Load(), "the refresh token Revoke sent to the zone")
+			assert.Equal(t, delegation.Status{State: delegation.StateRevoked}, h.source.Status())
+			h.clock.advance(lifetime)
+			assert.Equal(t, 1, h.count(grantDevice), "polls")
+		})
+	}
+}
+
+// TestRevokeDuringAWaitSendsNoPoll revokes while the poll waits between
+// requests. Revoke returns after the poll stops. The test then moves the clock
+// past the device code's lifetime and checks that the zone saw no poll.
+func TestRevokeDuringAWaitSendsNoPoll(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, setup{})
+	h.pending()
+	done := make(chan error, 1)
+	go func() { done <- h.source.Revoke(t.Context()) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err, "Revoke")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Revoke waited for a poll that only waits")
+	}
+	h.entered(delegation.StateRevoked)
+	h.clock.advance(lifetime)
+	assert.Zero(t, h.count(grantDevice), "polls after Revoke")
+}
+
+// TestRevokeDuringARefreshThatEndsTheGrantStaysRevoked holds a refresh that
+// the zone answers with invalid_grant until Revoke has run. The answer must
+// not move the source out of StateRevoked or start a device authorization.
+func TestRevokeDuringARefreshThatEndsTheGrantStaysRevoked(t *testing.T) {
+	t.Parallel()
+	refreshArrived := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var holdOnce sync.Once
+	h := newHarness(t, setup{
+		zone: fakeas.Options{RefusedResources: map[string]fakeas.Refusal{other: {Code: "invalid_grant"}}},
+		front: func(_ http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path == fakeas.TokenPath && r.ParseForm() == nil && r.PostForm.Get("resource") == other {
+				holdOnce.Do(func() {
+					close(refreshArrived)
+					<-releaseRefresh
+				})
+			}
+			return false
+		},
+	})
+	h.authorized()
+	refreshDone := make(chan error, 1)
+	go func() {
+		_, err := h.credential(other)
+		refreshDone <- err
+	}()
+	select {
+	case <-refreshArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the refresh did not reach the zone")
+	}
+	revokeDone := make(chan error, 1)
+	go func() { revokeDone <- h.source.Revoke(t.Context()) }()
+	h.entered(delegation.StateRevoked)
+	close(releaseRefresh)
+
+	select {
+	case err := <-refreshDone:
+		require.ErrorIs(t, err, credential.ErrDelegationMissing, "the refresh the zone refused")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the refresh did not finish")
+	}
+	select {
+	case err := <-revokeDone:
+		require.NoError(t, err, "Revoke")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Revoke did not finish")
+	}
+	assert.Equal(t, delegation.StateRevoked, h.source.Status().State)
+	assert.Equal(t, 1, h.count(""), "device authorizations")
+}
+
 // TestARefreshWaitingBehindAnotherStopsWithItsContext holds one refresh at
 // the zone, so a second refresh waits for it. Cancelling the second caller
 // must end its wait while the first refresh still runs.
