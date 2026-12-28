@@ -338,7 +338,7 @@ func TestStateTransitions(t *testing.T) {
 			},
 			// The request that reads the state starts the next authorization.
 			want: delegation.StateUnauthorized, err: credential.ErrDelegationPending, authorizations: 2,
-			lastErr: "oauth error expired_token",
+			lastErr: "poll for the owner's decision: oauth error expired_token",
 		},
 		{
 			name: "pending to denied on a non-expiry poll error",
@@ -357,7 +357,7 @@ func TestStateTransitions(t *testing.T) {
 				h.entered(delegation.StateDenied)
 			},
 			want: delegation.StateDenied, err: credential.ErrDelegationMissing, authorizations: 1,
-			lastErr: "oauth error invalid_client (HTTP 400)",
+			lastErr: "poll for the owner's decision: oauth error invalid_client (HTTP 400)",
 		},
 		{
 			name: "pending to revoked on Revoke",
@@ -388,7 +388,7 @@ func TestStateTransitions(t *testing.T) {
 				h.entered(delegation.StatePending)
 			},
 			want: delegation.StatePending, err: credential.ErrDelegationPending, authorizations: 2,
-			lastErr: "oauth error invalid_grant (HTTP 400)",
+			lastErr: "refresh the grant: oauth error invalid_grant (HTTP 400)",
 		},
 		{
 			name: "authorized to revoked on Revoke",
@@ -732,7 +732,8 @@ func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	assert.Equal(t, 2*interval, resumedWait, "resumed poll passes 2*interval to After")
 	status := h.source.Status()
 	assert.Equal(t, delegation.StatePending, status.State)
-	assert.NotEmpty(t, status.Error, "the last error names the failed poll")
+	assert.Equal(t, "poll for the owner's decision: zone request failed", status.Error,
+		"the last error names the failed poll")
 
 	require.NoError(t, h.zone.Approve(status.UserCode))
 	// Advancing by one original interval must not fire the resumed poll yet.
@@ -810,12 +811,13 @@ func TestNothingShowsTheDeviceCodeOrAToken(t *testing.T) {
 	require.NoError(t, err)
 	_, refreshErr := h.credential(other)
 	require.ErrorIs(t, refreshErr, credential.ErrExchangeFailed)
-	assert.Equal(t, credential.ErrExchangeFailed.Error()+": oauth error invalid_request (HTTP 400)", refreshErr.Error())
+	assert.Equal(t, credential.ErrExchangeFailed.Error()+": refresh the grant: oauth error invalid_request (HTTP 400)",
+		refreshErr.Error())
 	report(refreshErr)
 	revokeErr := h.source.Revoke(t.Context())
 	assert.Equal(t, "revoke the grant at the zone: oauth error invalid_request (HTTP 400)", revokeErr.Error())
 	report(revokeErr)
-	assert.Equal(t, "revoke the grant at the zone: "+h.source.Status().Error, revokeErr.Error())
+	assert.Equal(t, revokeErr.Error(), h.source.Status().Error)
 
 	secrets := h.issued()
 	// One device code, the device grant's two tokens and one refreshed token.
@@ -839,7 +841,11 @@ func TestADeniedRefreshHidesTheRefreshToken(t *testing.T) {
 			h.authorized()
 			_, err := h.credential(other)
 			require.ErrorIs(t, err, credential.ErrExchangeDenied)
-			assert.Equal(t, fmt.Sprintf("%s: oauth error %s (HTTP 400)", credential.ErrExchangeDenied, code), err.Error())
+			assert.Equal(
+				t,
+				fmt.Sprintf("%s: refresh the grant: oauth error %s (HTTP 400)", credential.ErrExchangeDenied, code),
+				err.Error(),
+			)
 			for _, secret := range h.issued() {
 				assert.NotContains(t, fmt.Sprintf("%+v %#v", err, err), secret)
 			}
@@ -891,7 +897,11 @@ func TestAPollErrorHidesTheDeviceCode(t *testing.T) {
 			require.NotEmpty(t, code, "the device code the poll sent")
 			status := h.source.Status()
 			assert.Equal(t, tc.want, status.State)
-			assert.Equal(t, fmt.Sprintf("oauth error invalid_request (HTTP %d)", tc.status), status.Error)
+			assert.Equal(
+				t,
+				fmt.Sprintf("poll for the owner's decision: oauth error invalid_request (HTTP %d)", tc.status),
+				status.Error,
+			)
 			assert.NotContains(t, status.Error, code)
 			encoded, err := json.Marshal(status)
 			require.NoError(t, err)
@@ -925,7 +935,7 @@ func TestAnUnknownErrorCodeHidesTheSecret(t *testing.T) {
 				require.ErrorIs(h.t, err, credential.ErrExchangeFailed)
 				return err
 			},
-			wantErr:   credential.ErrExchangeFailed.Error() + ": oauth error unknown (HTTP 400)",
+			wantErr:   credential.ErrExchangeFailed.Error() + ": refresh the grant: oauth error unknown (HTTP 400)",
 			wantState: delegation.StateAuthorized,
 		},
 		{
@@ -938,7 +948,7 @@ func TestAnUnknownErrorCodeHidesTheSecret(t *testing.T) {
 				return nil
 			},
 			wantState: delegation.StateDenied,
-			wantLast:  "oauth error unknown (HTTP 400)",
+			wantLast:  "poll for the owner's decision: oauth error unknown (HTTP 400)",
 		},
 	}
 	for _, tc := range tests {
@@ -1603,7 +1613,7 @@ func TestDiscoveryEndpointsMustBeHTTPS(t *testing.T) {
 				const want = "the zone metadata does not name a usable endpoint"
 				require.ErrorContains(t, err, "revoke the grant at the zone")
 				assert.Equal(t, "revoke the grant at the zone: "+want, err.Error())
-				assert.Equal(t, want, h.source.Status().Error)
+				assert.Equal(t, "revoke the grant at the zone: "+want, h.source.Status().Error)
 			},
 		},
 	}
@@ -1759,13 +1769,17 @@ func TestZoneFailuresNameAFixedPhrase(t *testing.T) {
 				h.authorized()
 				_, err = h.credential(other)
 				require.ErrorIs(t, err, credential.ErrExchangeFailed)
-				assert.Equal(t, credential.ErrExchangeFailed.Error()+": "+tc.want, err.Error())
+				assert.Equal(t, credential.ErrExchangeFailed.Error()+": refresh the grant: "+tc.want, err.Error())
 				assert.Equal(t, delegation.Status{State: delegation.StateAuthorized}, h.source.Status())
 			} else {
 				err = h.source.Authorize(t.Context())
 				require.Error(t, err, "Authorize")
 				assert.Equal(t, "request a device authorization: "+tc.want, err.Error())
-				assert.Equal(t, delegation.Status{State: delegation.StateUnauthorized, Error: tc.want}, h.source.Status())
+				assert.Equal(
+					t,
+					delegation.Status{State: delegation.StateUnauthorized, Error: "request a device authorization: " + tc.want},
+					h.source.Status(),
+				)
 			}
 			for _, text := range []string{err.Error(), h.source.Status().Error} {
 				assert.NotContains(t, text, "://", "a URL")

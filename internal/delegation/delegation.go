@@ -141,11 +141,24 @@ const expirySkew = 30 * time.Second
 var ErrConflict = errors.New("the delegation state does not allow a new device authorization")
 
 var (
-	errNoRefreshToken    = errors.New("the zone approved the device authorization without a refresh token")
-	errRefused           = errors.New("the owner refused the device authorization")
-	errRevokeFailed      = errors.New("revoke the grant at the zone")
-	errRequestDeviceAuth = errors.New("request a device authorization")
+	errNoRefreshToken = errors.New("the zone approved the device authorization without a refresh token")
+	errRefused        = errors.New("the owner refused the device authorization")
 )
+
+// These name the step of a zone failure. Every error and Status.Error that
+// reports a zone failure starts with one.
+var (
+	errRequestDeviceAuth = errors.New("request a device authorization")
+	errPoll              = errors.New("poll for the owner's decision")
+	errRefresh           = errors.New("refresh the grant")
+	errRevokeFailed      = errors.New("revoke the grant at the zone")
+)
+
+// failed is the error for a zone failure in step. Its text is the step and
+// zoneErrorText.
+func failed(step, err error) error {
+	return fmt.Errorf("%w: %s", step, zoneErrorText(err))
+}
 
 // scopes is the scope of every device authorization. Without offline_access
 // the zone does not issue a refresh token.
@@ -497,8 +510,9 @@ func (s *Source) Revoke(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.lastErr = zoneErrorText(err)
-		return fmt.Errorf("%w: %s", errRevokeFailed, s.lastErr)
+		failure := failed(errRevokeFailed, err)
+		s.lastErr = failure.Error()
+		return failure
 	}
 	if s.refreshToken == refreshToken {
 		s.refreshToken = ""
@@ -657,9 +671,9 @@ func (s *Source) started(next *flow, auth *oauth.DeviceAuthorization, err error)
 		return false
 	}
 	if err != nil {
-		text := zoneErrorText(err)
-		s.answer(next, fmt.Errorf("%w: %s", errRequestDeviceAuth, text))
-		s.leave(StateUnauthorized, text)
+		failure := failed(errRequestDeviceAuth, err)
+		s.answer(next, failure)
+		s.leave(StateUnauthorized, failure.Error())
 		return false
 	}
 	next.auth = auth
@@ -703,7 +717,7 @@ func (s *Source) retry(next *flow, err error) bool {
 	if s.flow != next {
 		return false
 	}
-	s.lastErr = zoneErrorText(err)
+	s.lastErr = failed(errPoll, err).Error()
 	return true
 }
 
@@ -741,11 +755,11 @@ func (s *Source) settleFailure(err error) {
 	zoneErr, _ := errors.AsType[*oauth.OAuthError](err)
 	switch {
 	case zoneErr != nil && zoneErr.ErrorCode == codeExpiredToken:
-		s.leave(StateUnauthorized, zoneErrorText(err))
+		s.leave(StateUnauthorized, failed(errPoll, err).Error())
 	case zoneErr != nil && zoneErr.ErrorCode == codeAccessDenied:
 		s.leave(StateDenied, errRefused.Error())
 	default:
-		s.leave(StateDenied, zoneErrorText(err))
+		s.leave(StateDenied, failed(errPoll, err).Error())
 	}
 }
 
@@ -876,22 +890,22 @@ func (s *Source) storeRefresh(
 // invalid_grant the grant is gone, so the source starts a new device
 // authorization. Every other failure leaves the state alone.
 func (s *Source) refused(ctx context.Context, err error, generation uint64) error {
-	text := zoneErrorText(err)
+	failure := failed(errRefresh, err)
 	zoneErr, ok := errors.AsType[*oauth.OAuthError](err)
 	if !ok {
-		return fmt.Errorf("%w: %s", credential.ErrExchangeFailed, text)
+		return fmt.Errorf("%w: %w", credential.ErrExchangeFailed, failure)
 	}
 	switch zoneErr.ErrorCode {
 	case codeInvalidGrant:
 		s.mu.Lock()
 		if s.generation == generation {
-			s.leave(StateUnauthorized, text)
+			s.leave(StateUnauthorized, failure.Error())
 		}
 		s.unlock()
 		return s.ask(ctx)
 	case codeAccessDenied, codeUnauthorizedClient, codeInvalidTarget, codeInsufficientAuthorization:
-		return fmt.Errorf("%w: %s", credential.ErrExchangeDenied, text)
+		return fmt.Errorf("%w: %w", credential.ErrExchangeDenied, failure)
 	default:
-		return fmt.Errorf("%w: %s", credential.ErrExchangeFailed, text)
+		return fmt.Errorf("%w: %w", credential.ErrExchangeFailed, failure)
 	}
 }
