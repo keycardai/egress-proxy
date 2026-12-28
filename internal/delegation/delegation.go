@@ -191,9 +191,13 @@ type Options struct {
 	// system clock.
 	Clock oauth.DeviceClock
 	// OnChange, when set, receives each state the source enters, in order.
+	// The call runs on the goroutine that changed the state, which can be
+	// Run's poll or a refresh, or on one that is delivering an earlier change.
 	// The source does not hold its lock during the call, so the callback can
-	// call the source. The call runs on the goroutine that changed the state
-	// or on one that is delivering an earlier change.
+	// call Status and Pending. NEVER call Authorize, Revoke or Credential from
+	// it. Each can wait for Run or for a refresh. The goroutine that delivers
+	// the change can be either one, and it stays blocked until the callback
+	// returns.
 	OnChange func(State)
 }
 

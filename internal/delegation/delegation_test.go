@@ -1327,8 +1327,12 @@ func TestRevokeDuringARefreshThatEndsTheGrantStaysRevoked(t *testing.T) {
 }
 
 // TestARefreshWaitingBehindAnotherStopsWithItsContext holds one refresh at
-// the zone, so a second refresh waits for it. Cancelling the second caller
-// must end its wait while the first refresh still runs.
+// the zone and starts a second with a context that has already ended. The
+// second must return the context error while the first still runs. That shows
+// refresh waits for the semaphore with the caller's context. The context ends
+// before the call, so the result does not depend on scheduling. The semaphore
+// API cannot show that a caller is queued. The test relies on x/sync's Acquire
+// to return ctx.Err() when ctx ends while it blocks.
 func TestARefreshWaitingBehindAnotherStopsWithItsContext(t *testing.T) {
 	t.Parallel()
 	refreshArrived := make(chan struct{})
@@ -1362,12 +1366,12 @@ func TestARefreshWaitingBehindAnotherStopsWithItsContext(t *testing.T) {
 	}()
 
 	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 	secondDone := make(chan error, 1)
 	go func() {
 		_, err := h.source.Credential(ctx, resource)
 		secondDone <- err
 	}()
-	cancel()
 	select {
 	case err := <-secondDone:
 		require.ErrorIs(t, err, credential.ErrExchangeFailed)
