@@ -25,7 +25,7 @@ ARG KO_IMAGE
 
 FROM ${KO_IMAGE} AS ko
 
-FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS setcap
+FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS setcap
 RUN apt-get update \
 	&& apt-get install --yes --no-install-recommends libcap2-bin \
 	&& rm -rf /var/lib/apt/lists/*
