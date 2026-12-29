@@ -68,7 +68,7 @@ const (
 	// DefaultResponseHeaderTimeout bounds the wait for an upstream response
 	// head. It does not bound a body, so a streamed response is unaffected.
 	DefaultResponseHeaderTimeout = 30 * time.Second
-	// DefaultExchangeTimeout limits one token exchange, including discovery.
+	// DefaultExchangeTimeout is the ExchangeTimeout when the document sets none.
 	DefaultExchangeTimeout = 10 * time.Second
 
 	// Version is the only document version this build reads.
@@ -320,8 +320,10 @@ type Limits struct {
 	// head once the request is written. It does not bound the body, so a
 	// streamed response runs as long as it stays active.
 	ResponseHeaderTimeout Duration `json:"response_header_timeout"`
-	// ExchangeTimeout limits one token exchange, including discovery. A
-	// request that exceeds it returns exchange_failed.
+	// ExchangeTimeout limits one request to the zone, including discovery: a
+	// token exchange or, in device mode, a device authorization request, one
+	// poll request, a refresh or a revocation. A proxied request whose zone
+	// request exceeds it returns exchange_failed.
 	ExchangeTimeout Duration `json:"exchange_timeout"`
 }
 

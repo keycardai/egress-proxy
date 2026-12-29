@@ -14,22 +14,17 @@ package exchange
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"net/netip"
-	"net/url"
-	"syscall"
 	"time"
 
 	"github.com/keycardai/go-sdk/oauth"
 
 	"github.com/keycardai/egress-proxy/internal/credential"
+	"github.com/keycardai/egress-proxy/internal/zone"
 )
 
 // substituteUserHeader is the JOSE header for the unsigned substitute-user
@@ -46,33 +41,11 @@ const (
 	codeInvalidGrant       = "invalid_grant"
 )
 
-// schemeHTTPS is the only scheme the exchange connects with. Client
-// authentication goes to the zone, so cleartext would put it on the wire.
-const schemeHTTPS = "https"
-
-// maxResponseSize limits a response from the zone. A token response holds the
-// access token, a refresh token, and any authorization details the zone
-// returns, so the limit sits well above the size of one token.
-const maxResponseSize = 1 << 20
-
 // DefaultTimeout is the budget for one exchange when Options sets no value.
 // It covers discovery and the token request.
-const DefaultTimeout = 10 * time.Second
+const DefaultTimeout = zone.DefaultTimeout
 
-// dialTimeout and tlsHandshakeTimeout limit the zone connection. A zone that
-// accepts a socket and then goes quiet cannot hold a request past the budget.
-const (
-	dialTimeout         = 5 * time.Second
-	tlsHandshakeTimeout = 5 * time.Second
-)
-
-var (
-	errConfigure = errors.New("configure the token exchange")
-	errDenied    = errors.New("the address is on the platform deny list")
-	errCleartext = errors.New("the zone must be https")
-	errRedirect  = errors.New("the zone redirected the exchange")
-	errTooLarge  = errors.New("the zone answered with more than 1 MiB")
-)
+var errConfigure = errors.New("configure the token exchange")
 
 // Options configures a Source. Exactly one of WorkloadTokenFile and
 // ClientSecret authenticates the client.
@@ -116,31 +89,21 @@ type Source struct {
 // New builds the source without reading from the network. If the zone is
 // unreachable at start-up, requests fail instead of stopping the process.
 func New(opts Options) (*Source, error) {
-	if err := opts.checkZoneURL(); err != nil {
-		return nil, err
-	}
-	application, describe, err := opts.application()
+	client, err := zone.New(zone.Options{
+		ZoneURL: opts.ZoneURL, ClientID: opts.ClientID,
+		WorkloadTokenFile: opts.WorkloadTokenFile, ClientSecret: opts.ClientSecret,
+		Timeout: opts.Timeout, Roots: opts.Roots, DenyAddr: opts.DenyAddr,
+	})
 	if err != nil {
+		//nolint:wrapcheck // zone.New names the setting it refuses
 		return nil, err
 	}
 	subject, err := substituteUserToken(opts.ImpersonateUser)
 	if err != nil {
 		return nil, err
 	}
-	timeout := opts.Timeout
-	if timeout == 0 {
-		timeout = DefaultTimeout
-	}
-	httpClient := &http.Client{
-		Transport: guard{base: opts.transport()},
-		Timeout:   timeout,
-		// Discovery names the token endpoint. A redirect away from it would
-		// move client authentication to another host.
-		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-			return fmt.Errorf("%w to %s", errRedirect, req.URL.Redacted())
-		},
-	}
-	clientOpts := []oauth.TokenExchangeClientOption{oauth.WithTokenExchangeHTTPClient(httpClient)}
+	application := client.Application
+	clientOpts := []oauth.TokenExchangeClientOption{oauth.WithTokenExchangeHTTPClient(client.HTTP)}
 	// A client secret authenticates with its basic-auth pair.
 	if auth := application.Auth(opts.ZoneURL); auth != nil {
 		clientOpts = append(clientOpts, oauth.WithClientCredentials(auth.ClientID, auth.ClientSecret))
@@ -149,147 +112,10 @@ func New(opts Options) (*Source, error) {
 		client:      oauth.NewTokenExchangeClient(opts.ZoneURL, clientOpts...),
 		application: application,
 		subject:     subject,
-		timeout:     timeout,
+		timeout:     client.Timeout,
 		describe: fmt.Sprintf("a Keycard token exchange at %s impersonating %s, %s",
-			opts.ZoneURL, opts.ImpersonateUser, describe),
+			opts.ZoneURL, opts.ImpersonateUser, client.Mechanism),
 	}, nil
-}
-
-// checkZoneURL refuses a zone that the exchange must not authenticate to.
-// internal/config applies the same rule, and this check covers a Source that
-// another caller builds.
-func (o Options) checkZoneURL() error {
-	parsed, err := url.Parse(o.ZoneURL)
-	if err != nil {
-		return fmt.Errorf("%w: identity.zone_url does not parse: %w", errConfigure, err)
-	}
-	if parsed.Scheme != schemeHTTPS {
-		return fmt.Errorf("%w: %w, not %q", errConfigure, errCleartext, o.ZoneURL)
-	}
-	return nil
-}
-
-// application builds the client credential and the description text. It
-// refuses a configuration that names neither mechanism, and one that names
-// both.
-//
-//nolint:ireturn // the SDK uses one interface for both mechanisms
-func (o Options) application() (oauth.ApplicationCredential, string, error) {
-	switch {
-	case o.WorkloadTokenFile != "" && o.ClientSecret != "":
-		return nil, "", fmt.Errorf(
-			"%w: it names a workload token file and a client secret; configure one", errConfigure,
-		)
-	case o.WorkloadTokenFile != "":
-		return o.workloadIdentity()
-	case o.ClientSecret != "":
-		application, err := oauth.NewClientSecret(o.ClientID, o.ClientSecret)
-		if err != nil {
-			return nil, "", fmt.Errorf("%w: %w", errConfigure, err)
-		}
-		return application, "authenticated by a client secret", nil
-	default:
-		return nil, "", fmt.Errorf("%w: it names no workload token file and no client secret", errConfigure)
-	}
-}
-
-// workloadIdentity authenticates with the projected ServiceAccount token. The
-// client ID goes on the form beside the assertion, because the token-federation
-// credential identifies the client by that parameter.
-//
-//nolint:ireturn // the SDK uses one interface for both mechanisms
-func (o Options) workloadIdentity() (oauth.ApplicationCredential, string, error) {
-	if err := credential.CheckTokenFile(errConfigure, o.WorkloadTokenFile); err != nil {
-		//nolint:wrapcheck // CheckTokenFile wraps errConfigure, which callers match on
-		return nil, "", err
-	}
-	tokens, err := oauth.NewFileTokenSource(oauth.WithFileTokenPath(o.WorkloadTokenFile))
-	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", errConfigure, err)
-	}
-	application, err := oauth.NewWorkloadIdentity(tokens, oauth.WithWorkloadClientID(o.ClientID))
-	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", errConfigure, err)
-	}
-	return application, "authenticated by the workload token at " + o.WorkloadTokenFile, nil
-}
-
-// transport connects to the zone with TLS 1.2 or later, the configured roots,
-// no proxy, and the deny list on every resolved address.
-func (o Options) transport() *http.Transport {
-	denyAddr := o.DenyAddr
-	dialer := &net.Dialer{
-		Timeout: dialTimeout,
-		ControlContext: func(_ context.Context, _, address string, _ syscall.RawConn) error {
-			if denyAddr == nil {
-				return nil
-			}
-			addrPort, err := netip.ParseAddrPort(address)
-			if err != nil || denyAddr(addrPort.Addr()) {
-				return fmt.Errorf("%w: %s", errDenied, address)
-			}
-			return nil
-		},
-	}
-	return &http.Transport{
-		Proxy:               nil,
-		DialContext:         dialer.DialContext,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: o.Roots},
-		TLSHandshakeTimeout: tlsHandshakeTimeout,
-	}
-}
-
-// guard refuses a cleartext request and limits the size of every response.
-// Discovery and the token request both go through it, so metadata that names
-// an http token_endpoint reaches no socket.
-type guard struct {
-	base http.RoundTripper
-}
-
-func (g guard) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Scheme != schemeHTTPS {
-		return nil, fmt.Errorf("%w: %s", errCleartext, req.URL.Redacted())
-	}
-	response, err := g.base.RoundTrip(req)
-	if err != nil {
-		return nil, fmt.Errorf("reach the zone: %w", err)
-	}
-	response.Body = &limitedBody{body: response.Body, left: maxResponseSize}
-	return response, nil
-}
-
-// limitedBody reads at most maxResponseSize bytes and fails past that. It
-// reads one byte beyond the limit to tell a body at the limit from a longer
-// one.
-type limitedBody struct {
-	body io.ReadCloser
-	left int64
-}
-
-func (b *limitedBody) Read(buf []byte) (int, error) {
-	if b.left < 0 {
-		return 0, errTooLarge
-	}
-	if int64(len(buf)) > b.left+1 {
-		buf = buf[:b.left+1]
-	}
-	read, err := b.body.Read(buf)
-	b.left -= int64(read)
-	if b.left < 0 {
-		return 0, errTooLarge
-	}
-	if err != nil {
-		//nolint:wrapcheck // io.EOF must stay unwrapped so a reader stops
-		return read, err
-	}
-	return read, nil
-}
-
-func (b *limitedBody) Close() error {
-	if err := b.body.Close(); err != nil {
-		return fmt.Errorf("close the zone response: %w", err)
-	}
-	return nil
 }
 
 // Credential exchanges for the resource's access token. It returns
@@ -318,40 +144,7 @@ func (s *Source) Credential(ctx context.Context, resource string) (credential.Is
 	if err != nil {
 		return credential.Issued{}, classify(err)
 	}
-	if placedByEndpoint(response.TokenType) {
-		return credential.Issued{Value: response.AccessToken}, nil
-	}
-	return credential.Issued{Value: response.AccessToken, Token: response}, nil
-}
-
-// placedByEndpoint reports whether a token_type goes where the endpoint
-// placement says. Only Bearer does. The SDK reports a response without
-// token_type as Bearer. RFC 6749 section 5.1 compares token_type without
-// regard to case. The comparison folds ASCII letters only, as the SDK does,
-// so a token_type the SDK refuses never goes to the endpoint placement.
-func placedByEndpoint(tokenType string) bool {
-	return equalFoldASCII(tokenType, oauth.TokenTypeBearer)
-}
-
-// equalFoldASCII reports whether a and b are equal when ASCII letters are
-// compared without regard to case. Every other byte must match exactly.
-func equalFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if lowerASCII(a[i]) != lowerASCII(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func lowerASCII(c byte) byte {
-	if 'A' <= c && c <= 'Z' {
-		return c + 'a' - 'A'
-	}
-	return c
+	return credential.IssuedFromToken(response), nil
 }
 
 // Describe names the zone, the user, and the mechanism. It never includes the
