@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,7 +19,9 @@ import (
 
 	"github.com/keycardai/egress-proxy/internal/admin"
 	"github.com/keycardai/egress-proxy/internal/config"
+	"github.com/keycardai/egress-proxy/internal/credential"
 	"github.com/keycardai/egress-proxy/internal/delegation"
+	"github.com/keycardai/egress-proxy/test/fakeas"
 )
 
 // errZoneDown stands in for a zone that does not answer a revocation.
@@ -153,4 +159,96 @@ func TestRevokeWaitsForAZoneSlowerThanAProbe(t *testing.T) {
 	err := cmd.Run(t.Context(), []string{"egress-proxy", "--admin", socket, "delegation", "revoke"})
 	require.NoError(t, err, "revoke against a zone slower than a probe")
 	assert.JSONEq(t, `{"state": "revoked"}`, out.String(), "revoke prints the status")
+}
+
+// TestStopRevokesTheGrant authorizes a source against a fake zone, stops it,
+// and runs the revoke at stop against a zone that accepts, fails or does not
+// answer. The process must log which one happened. A zone that does not answer
+// must not hold the stop past limits.exchange_timeout.
+func TestStopRevokesTheGrant(t *testing.T) {
+	t.Parallel()
+	const clientID, clientSecret = "egress-proxy", "client-secret-value"
+	const exchangeTimeout = 500 * time.Millisecond
+	const notRevoked = `"level":"WARN","msg":"delegation not revoked at stop","error":"revoke the grant at the zone: `
+	tests := []struct {
+		name    string
+		revoke  func(w http.ResponseWriter, r *http.Request, zone http.Handler, release <-chan struct{})
+		wantLog string
+	}{
+		{
+			name: "the zone revokes the grant",
+			revoke: func(w http.ResponseWriter, r *http.Request, zone http.Handler, _ <-chan struct{}) {
+				zone.ServeHTTP(w, r)
+			},
+			wantLog: `"level":"INFO","msg":"delegation revoked at stop"`,
+		},
+		{
+			name: "the zone fails the revocation",
+			revoke: func(w http.ResponseWriter, _ *http.Request, _ http.Handler, _ <-chan struct{}) {
+				w.WriteHeader(http.StatusInternalServerError)
+			},
+			wantLog: notRevoked + `zone returned HTTP 500"`,
+		},
+		{
+			name: "the zone does not answer",
+			revoke: func(_ http.ResponseWriter, _ *http.Request, _ http.Handler, release <-chan struct{}) {
+				<-release
+			},
+			wantLog: notRevoked + `zone request timed out"`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			zone := fakeas.New(
+				fakeas.Options{ClientSecrets: map[string]string{clientID: clientSecret}, Interval: time.Second},
+			)
+			release := make(chan struct{})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == fakeas.RevokePath {
+					tc.revoke(w, r, zone, release)
+					return
+				}
+				zone.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			changes := make(chan delegation.State, 8)
+			source, err := delegation.New(delegation.Options{
+				ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
+				OnChange: func(state delegation.State) { changes <- state },
+			})
+			require.NoError(t, err)
+			runCtx, stopRun := context.WithCancel(t.Context())
+			ran := make(chan error, 1)
+			go func() { ran <- source.Run(runCtx) }()
+
+			_, err = source.Credential(t.Context(), "https://api.example.com")
+			require.ErrorIs(t, err, credential.ErrDelegationPending)
+			require.NoError(t, zone.Approve(source.Status().UserCode), "approve")
+			for state := delegation.StatePending; state != delegation.StateAuthorized; {
+				select {
+				case state = <-changes:
+				case <-time.After(10 * time.Second):
+					require.FailNow(t, "the source was not authorized", "last state %s", state)
+				}
+			}
+			stopRun()
+			require.NoError(t, <-ran)
+
+			var logs strings.Builder
+			proc := &process{
+				cfg:        &config.Config{Limits: config.Limits{ExchangeTimeout: config.Duration(exchangeTimeout)}},
+				logger:     slog.New(slog.NewJSONHandler(&logs, nil)),
+				delegation: source,
+			}
+			started := time.Now()
+			proc.revokeOnStop(t.Context())
+			assert.Less(t, time.Since(started), exchangeTimeout+time.Second, "the revoke at stop is capped")
+			assert.Contains(t, logs.String(), tc.wantLog)
+			assert.Equal(t, delegation.StateRevoked, source.Status().State)
+		})
+	}
 }
