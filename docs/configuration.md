@@ -179,7 +179,11 @@ error other than `expired_token`, the proxy answers 403 with
 `egress-proxy delegation authorize`. After `egress-proxy delegation revoke`,
 the proxy answers 403 with `delegation_missing` until the process restarts.
 The proxy holds the grant in process memory, so a restart needs a new
-approval.
+approval. When the proxy stops, it revokes the grant at the zone after every
+server has drained, and logs `delegation revoked at stop`. A failure is logged
+as `delegation not revoked at stop` and does not change the exit status. A
+process that is killed does not revoke, so run `egress-proxy delegation
+revoke` when the work ends.
 
 A client secret uses `client_secret_basic` and names no ServiceAccount. A zone
 that accepts the secret permits impersonation based on that secret alone. Bind

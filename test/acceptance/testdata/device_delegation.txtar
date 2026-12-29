@@ -122,6 +122,10 @@ grep -count=1 '^request ' upstream/requests.log
 sigterm
 wait proxy
 
+# The grant is already revoked, so the stop does not call the zone again.
+stderr '"msg":"delegation revoked at stop"'
+grep -count=1 'device path=/oauth2/revoke ' zone/requests.log
+
 # The start-up announcement names the zone, the client, the mode and the state.
 stderr '"msg":"delegation","delegation":\{"client":"acceptance-app-credential","mode":"device","state":"unauthorized","zone":"https://127.0.0.1:\d+"\}'
 
@@ -171,10 +175,17 @@ grep -count=1 '^request ' upstream/requests.log
 # Only the admin socket starts another authorization after a refusal.
 exec egress-proxy delegation authorize
 stdout '"state": "pending"'
+cp stdout reauthorize.json
 grep -count=3 'device path=/oauth2/device_authorization ' zone/requests.log
 
+# A stop revokes the grant at the zone. A restart cannot use it, and nobody
+# else holds the refresh token.
+owner approve zone reauthorize.json
+waitstate $SECOND_ADMIN_DIR/admin.sock authorized
 sigterm
 wait second
+stderr '"msg":"delegation revoked at stop"'
+grep -count=2 'device path=/oauth2/revoke ' zone/requests.log
 audit stdout scope=request request.path=/granted/repos decision.verdict=deny decision.reason=delegation_pending
 audit stdout scope=request request.path=/granted/repos decision.verdict=deny decision.reason=delegation_missing
 ! audit stdout decision.reason=endpoint_allowed scope=request

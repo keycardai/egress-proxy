@@ -800,10 +800,30 @@ func (p *process) serve(ctx context.Context) error {
 		p.logger.Info("stopping", slog.String("cause", context.Cause(ctx).Error()))
 		return nil
 	})
-	if err := group.Wait(); err != nil {
+	err = group.Wait()
+	if p.delegation != nil {
+		p.revokeOnStop(ctx)
+	}
+	if err != nil {
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
+}
+
+// revokeOnStop revokes the grant once every server has stopped. A restart
+// cannot use the grant, because the refresh token lives only in memory, so a
+// grant left at the zone stays live with nobody holding it. The revocation,
+// including its wait for a refresh in flight, has limits.exchange_timeout in
+// all. A failure is logged and does not change the exit status. ctx has ended
+// by then, so the revocation runs without its cancellation.
+func (p *process) revokeOnStop(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.Limits.ExchangeTimeout.Duration())
+	defer cancel()
+	if err := p.delegation.Revoke(ctx); err != nil {
+		p.logger.Warn("delegation not revoked at stop", slog.String("error", err.Error()))
+		return
+	}
+	p.logger.Info("delegation revoked at stop")
 }
 
 // version is the module version recorded in the binary, or "devel" for a
