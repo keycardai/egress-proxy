@@ -325,6 +325,10 @@ func (s *Server) serveTunnelRequest(w http.ResponseWriter, r *http.Request) {
 		s.logger.Info("refused a request",
 			slog.String("request_id", requestID),
 			slog.String("reason", string(decision.Reason)))
+		if decision.Reason == policy.ReasonDelegationPending {
+			s.writePending(w, requestID)
+			return
+		}
 		writeDeny(w, statusFor(decision.Reason), decision.Reason, requestID)
 		return
 	}
@@ -421,6 +425,10 @@ func credentialReason(err error) policy.Reason {
 		return policy.ReasonExchangeDenied
 	case errors.Is(err, credential.ErrExchangeFailed):
 		return policy.ReasonExchangeFailed
+	case errors.Is(err, credential.ErrDelegationPending):
+		return policy.ReasonDelegationPending
+	case errors.Is(err, credential.ErrDelegationMissing):
+		return policy.ReasonDelegationMissing
 	default:
 		return policy.ReasonCredentialUnavailable
 	}
@@ -623,8 +631,10 @@ func statusFor(reason policy.Reason) int {
 		return http.StatusInternalServerError
 	case policy.ReasonDenyAlways, policy.ReasonNoMatchingEndpoint, policy.ReasonHostMismatch, policy.ReasonNoSNI,
 		policy.ReasonCleartextNotForwarded, policy.ReasonNotRedirected, policy.ReasonCredentialUnavailable,
-		policy.ReasonExchangeDenied:
+		policy.ReasonExchangeDenied, policy.ReasonDelegationMissing:
 		return http.StatusForbidden
+	case policy.ReasonDelegationPending:
+		return http.StatusNetworkAuthenticationRequired
 	case policy.ReasonEndpointAllowed:
 		// An allow never reaches this function. The case is here because
 		// exhaustive requires every reason code, whatever the default arm

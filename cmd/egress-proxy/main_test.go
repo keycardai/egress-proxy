@@ -22,6 +22,7 @@ import (
 	"github.com/keycardai/egress-proxy/internal/audit"
 	"github.com/keycardai/egress-proxy/internal/ca"
 	"github.com/keycardai/egress-proxy/internal/config"
+	"github.com/keycardai/egress-proxy/internal/delegation"
 	"github.com/keycardai/egress-proxy/internal/dns"
 	"github.com/keycardai/egress-proxy/internal/netsetup"
 	"github.com/keycardai/egress-proxy/internal/proxy"
@@ -667,17 +668,27 @@ func probeAdmin(ctx context.Context, t *testing.T, socket, route string) (int, s
 	return resp.StatusCode, string(body), nil
 }
 
-// TestDeviceCodeRefusedAtStart checks that the process refuses to start in
-// device_code mode. config.Load accepts the document, and credentialSource
-// refuses it because it has no device_code source.
-func TestDeviceCodeRefusedAtStart(t *testing.T) {
+// TestDeviceCodeBuildsTheDelegationSource checks that a document in
+// device_code mode builds the delegation source, and that the process reports
+// the zone, the client, the mode and the state for it.
+func TestDeviceCodeBuildsTheDelegationSource(t *testing.T) {
 	t.Parallel()
 	document := filepath.Join("..", "..", "internal", "config", "testdata", "compat", "device-delegation.yaml")
-	cfg, err := config.Load(document, config.Overrides{})
+	token := filepath.Join(t.TempDir(), "oidc-token")
+	require.NoError(t, os.WriteFile(token, []byte("a.workload.token"), 0o600), "write the workload token")
+	cfg, err := config.Load(document, config.Overrides{WorkloadTokenFile: token})
 	require.NoError(t, err, "Load")
 	require.Equal(t, config.SourceDeviceCode, cfg.CredentialSource(), "the configured source")
-	source, err := credentialSource(cfg, nil, nil)
-	require.ErrorIs(t, err, errCredentials)
-	require.EqualError(t, err, `credentials: "device_code" is not a source this build reads`)
-	assert.Nil(t, source, "a refused source")
+	source, device, err := credentialSource(cfg, nil, nil, slog.New(slog.DiscardHandler))
+	require.NoError(t, err, "credentialSource")
+	require.NotNil(t, device, "the delegation source")
+	assert.Same(t, device, source, "the proxy reads its credentials from the delegation source")
+	assert.NotNil(t, pendingOf(device), "the pending answer reads the delegation source")
+	assert.Nil(t, pendingOf(nil), "no pending reader outside device mode")
+
+	proc := &process{cfg: cfg, delegation: device}
+	assert.Equal(t, map[string]any{
+		"zone": "https://acme.keycard.cloud", "client": "egress-gate",
+		"mode": "device", "state": delegation.StateUnauthorized,
+	}, proc.delegationInfo(), "the delegation the process announces")
 }

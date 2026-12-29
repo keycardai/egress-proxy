@@ -29,6 +29,7 @@ import (
 	"github.com/keycardai/egress-proxy/internal/audit"
 	"github.com/keycardai/egress-proxy/internal/ca"
 	"github.com/keycardai/egress-proxy/internal/credential"
+	"github.com/keycardai/egress-proxy/internal/delegation"
 	"github.com/keycardai/egress-proxy/internal/policy"
 	"github.com/keycardai/egress-proxy/internal/proxy"
 )
@@ -288,6 +289,8 @@ type harnessOptions struct {
 	endpoints func(port int) []policy.Endpoint
 	// credentials is the source for endpoint credentials. Nil means no source.
 	credentials credential.Source
+	// pending describes the device authorization that waits. Nil means none.
+	pending func() (delegation.Pending, bool)
 }
 
 func start(t *testing.T, opts harnessOptions) *harness {
@@ -320,6 +323,7 @@ func start(t *testing.T, opts harnessOptions) *harness {
 		Matcher:      matcher,
 		Certificates: store,
 		Credentials:  opts.credentials,
+		Pending:      opts.pending,
 		Logger:       slog.New(slog.NewJSONHandler(logs, nil)),
 		Audit: audit.NewStamped(sink, audit.Stamp{
 			SandboxID: "sbx-test", DocumentDigest: "sha256:doc", ConfigDigest: "sha256:cfg",
