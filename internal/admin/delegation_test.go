@@ -200,9 +200,8 @@ func (h *hangingDelegation) Revoke(ctx context.Context) error {
 	return nil
 }
 
-// TestRevokeOutlivesTheCaller hangs up while the zone call is in flight.
-// Revoke has dropped the tokens by then, so a cancelled call leaves the
-// grant alive at the zone with nothing to revoke it with.
+// TestRevokeOutlivesTheCaller hangs up while Revoke runs. The context Revoke
+// sees must not end, so the revocation reaches the zone.
 func TestRevokeOutlivesTheCaller(t *testing.T) {
 	t.Parallel()
 	source := &hangingDelegation{

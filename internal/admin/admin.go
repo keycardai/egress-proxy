@@ -161,9 +161,9 @@ func routes(opts Options) *http.ServeMux {
 // failure is the status, so a caller reads the user code from the answer to
 // the authorization it started.
 //
-// A revocation outlives the caller. Revoke drops the tokens before it calls
-// the zone, so a call that stops when the caller hangs up leaves a grant the
-// zone still honours and no token to revoke it with. Revoke bounds the call.
+// A revocation outlives the caller, so a caller that hangs up does not leave
+// the grant live at the zone. Each zone request that Revoke makes or waits for
+// ends within the zone timeout.
 func delegationRoutes(mux *http.ServeMux, source Delegation) {
 	mux.HandleFunc("GET /delegation", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, source.Status())

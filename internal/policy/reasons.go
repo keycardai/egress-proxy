@@ -75,9 +75,12 @@ const (
 	// ReasonDelegationPending means that the owner has not approved the
 	// device authorization yet. A retry succeeds once the owner approves.
 	ReasonDelegationPending Reason = "delegation_pending"
-	// ReasonDelegationMissing means that the owner refused the device
-	// authorization, or the grant was revoked. A retry returns the same
-	// answer until an operator starts another authorization.
+	// ReasonDelegationMissing means that the proxy has no grant to use. The
+	// owner refused the device authorization, the zone ended it with an
+	// error, or an operator revoked the grant. After a refusal or an error, a
+	// retry returns the same answer until an operator starts another
+	// authorization. After a revocation, it returns the same answer until the
+	// process restarts.
 	ReasonDelegationMissing Reason = "delegation_missing"
 	// ReasonUpstreamFailed means an allowed request produced no response
 	// from the upstream.

@@ -173,9 +173,13 @@ seconds, and an `application/problem+json` body:
 zone's verification page otherwise. The body never holds the user code or a
 link that includes it. The operator reads the code from the admin socket.
 
-After the owner refuses, and after a revocation, the proxy answers 403 with
-`delegation_missing` until an operator starts another authorization. The
-proxy holds the grant in process memory, so a restart needs a new approval.
+After the owner refuses, or the zone ends the device authorization with an
+error other than `expired_token`, the proxy answers 403 with
+`delegation_missing`. It does so until an operator runs
+`egress-proxy delegation authorize`. After `egress-proxy delegation revoke`,
+the proxy answers 403 with `delegation_missing` until the process restarts.
+The proxy holds the grant in process memory, so a restart needs a new
+approval.
 
 A client secret uses `client_secret_basic` and names no ServiceAccount. A zone
 that accepts the secret permits impersonation based on that secret alone. Bind
@@ -236,7 +240,7 @@ mode these routes answer 404.
 |---|---|
 | `GET /delegation` | 200 with the delegation status as JSON: `state`, and for a pending authorization `user_code`, `verification_uri`, `verification_uri_complete` and `expires_at`. `error` holds the last failure of a device authorization or of the grant. The state is one of `unauthorized`, `pending`, `authorized`, `denied` and `revoked`. |
 | `POST /delegation/authorize` | 202 with the status once a device authorization starts. 409 in a state that cannot start one, which is every state but `unauthorized` and `denied`. 502 when the zone refuses or cannot be reached. |
-| `POST /delegation/revoke` | 200 with the status. The proxy drops the refresh token and every cached access token and revokes the grant at the zone. A second call answers the same. 502 when the zone call fails, and the proxy drops the tokens anyway. The zone call runs to its end when the caller hangs up, and `error` in the status holds its failure. |
+| `POST /delegation/revoke` | 200 with the status once the zone revokes the grant, or when nothing is left to revoke. The proxy stops using the grant and drops every cached access token before it calls the zone. 502 when the zone call fails. The proxy then keeps the refresh token only for the next call, which retries the zone call, and `error` in the status holds the failure. The revocation runs to its end when the caller hangs up. |
 
 `/info` and the start-up announcement hold a `delegation` object with the
 `zone`, the `client`, the `mode` and, in device mode, the `state`. They never
@@ -541,12 +545,15 @@ identifies a captured connection in the audit stream.
 | `credential_unavailable` | deny | request | The proxy did not put a credential in the request. The process has no source, the source has none for the endpoint resource, the zone returned a token the proxy cannot write, or the writer reported an error. `decision.error` identifies the cause. |
 | `exchange_denied` | deny | request | The zone read its policy and refused the token exchange. Its policy does not permit this proxy to act for `identity.impersonate.user` on the endpoint resource, it does not permit this client to impersonate at all, or it does not know that user. The zone answers `access_denied`, `unauthorized_client`, or `invalid_grant`. A retry gets the same answer. |
 | `exchange_failed` | deny | request | The token exchange did not complete. Discovery failed, the zone was unreachable, it refused the exchange for a reason that is not its policy, or the exchange spent `limits.exchange_timeout`. The proxy does not know whether the credential would have been granted. |
+| `delegation_pending` | deny | request | In `device_code` mode, the endpoint names a credential and the owner has not approved the device authorization yet. The proxy answers 511 with a problem document that names the approval page. A retry succeeds once the owner approves. |
+| `delegation_missing` | deny | request | In `device_code` mode, the endpoint names a credential and the proxy has no grant to use. The owner refused, the zone ended the device authorization with an error, or an operator revoked the grant. After a refusal or an error, a retry gets the same answer until an operator runs `egress-proxy delegation authorize`. After a revocation, it gets the same answer until the process restarts. |
 | `upstream_failed` | deny | request | An allowed request produced no response from the upstream. |
 | `certificate_unavailable` | deny | connection | The policy allowed the server name and the proxy could not mint a leaf for it. The handshake fails and no request crosses the tunnel. |
 
 A refusal names its reason in the `X-Keycard-Deny-Reason` header. It holds
 the connection or request ID in `X-Keycard-Request-Id`. The proxy uses status
-403 for a policy refusal, 400 for a malformed or non-proxy request, and 502 when
+403 for a policy refusal and for `delegation_missing`, 511 for
+`delegation_pending`, 400 for a malformed or non-proxy request, and 502 when
 a dependency fails. `upstream_failed` and `exchange_failed` both answer 502
 because a retry can succeed. A refused handshake does not have a response to put
 a header on. The client sees a TLS failure, and the record names the reason.
