@@ -614,7 +614,7 @@ func (s *Source) serve(ctx context.Context, next *flow) {
 	auth, err := s.device.RequestDeviceAuthorization(reqCtx, oauth.DeviceAuthorizationRequest{Scopes: scopes()})
 	cancelReq()
 	if s.started(next, auth, err) {
-		s.poll(ctx, flowCtx, *auth, next)
+		s.poll(flowCtx, *auth, next)
 	}
 }
 
@@ -648,12 +648,11 @@ func (s *Source) answer(next *flow, err error) {
 }
 
 // poll asks the zone for the owner's decision on next until the zone gives
-// it, the authorization expires, or flowCtx or ctx ends. It waits the
-// interval before each poll request, as RFC 8628 section 3.5 asks. Each poll
-// request runs on ctx. NEVER send one on flowCtx: the zone can issue tokens in
-// answer to a request, and Revoke must see them to revoke them. Revoke ends
-// flowCtx, which stops the loop at its next wait.
-func (s *Source) poll(ctx, flowCtx context.Context, auth oauth.DeviceAuthorization, next *flow) {
+// it, the authorization expires or ctx ends. It waits the interval before
+// each poll request, as RFC 8628 section 3.5 asks. ctx ends the waits only.
+// NEVER let it cancel a poll request: the zone can issue tokens in answer, and
+// Revoke must see them to revoke them. The request timeout bounds each one.
+func (s *Source) poll(ctx context.Context, auth oauth.DeviceAuthorization, next *flow) {
 	expired := &oauth.OAuthError{ErrorCode: codeExpiredToken}
 	interval := pollIntervalOf(auth.Interval)
 	for {
@@ -663,7 +662,7 @@ func (s *Source) poll(ctx, flowCtx context.Context, auth oauth.DeviceAuthorizati
 			return
 		}
 		select {
-		case <-flowCtx.Done():
+		case <-ctx.Done():
 			return
 		case <-s.clock.After(interval):
 		}
@@ -671,10 +670,7 @@ func (s *Source) poll(ctx, flowCtx context.Context, auth oauth.DeviceAuthorizati
 			s.settle(next, nil, expired)
 			return
 		}
-		response, err := s.device.PollToken(ctx, auth)
-		if ctx.Err() != nil {
-			return
-		}
+		response, err := s.device.PollToken(context.WithoutCancel(ctx), auth)
 		wait, again := backoff(interval, err)
 		if !again {
 			s.settle(next, response, err)

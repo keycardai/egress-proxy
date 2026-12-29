@@ -1577,6 +1577,75 @@ func TestShutdownStopsPollInPending(t *testing.T) {
 	assert.Equal(t, delegation.StatePending, source.Status().State, "shutdown leaves state pending")
 }
 
+// TestShutdownLetsAPollInFlightFinish stops Run while the zone holds a poll
+// that answers with the owner's approval. The poll must reach its answer, so
+// the source holds the refresh token and Revoke can revoke it at the zone.
+func TestShutdownLetsAPollInFlightFinish(t *testing.T) {
+	t.Parallel()
+	clock := newClock()
+	zone := fakeas.New(fakeas.Options{
+		ClientSecrets:  map[string]string{clientID: clientSecret},
+		Interval:       interval,
+		DeviceLifetime: lifetime,
+		Now:            clock.Now,
+	})
+	pollArrived := make(chan struct{})
+	releasePoll := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releasePoll) })
+	var revoked atomic.Value
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fakeas.TokenPath && r.ParseForm() == nil && r.PostForm.Get("grant_type") == grantDevice {
+			close(pollArrived)
+			<-releasePoll
+		}
+		if r.URL.Path == fakeas.RevokePath && r.ParseForm() == nil {
+			revoked.Store(r.PostForm.Get("token"))
+		}
+		zone.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(release)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	source, err := delegation.New(delegation.Options{
+		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret,
+		Roots: roots, Clock: clock,
+	})
+	require.NoError(t, err)
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- source.Run(runCtx) }()
+
+	_, err = source.Credential(t.Context(), resource)
+	require.ErrorIs(t, err, credential.ErrDelegationPending)
+	select {
+	case <-clock.waits:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "poll did not start waiting")
+	}
+	require.NoError(t, zone.Approve(source.Status().UserCode), "approve")
+	clock.advance(interval)
+	select {
+	case <-pollArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the poll did not reach the zone")
+	}
+
+	cancelRun()
+	release()
+	select {
+	case runErr := <-done:
+		require.NoError(t, runErr)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Run did not stop after the poll answered")
+	}
+	assert.Equal(t, delegation.StateAuthorized, source.Status().State, "the poll in flight settled the state")
+
+	require.NoError(t, source.Revoke(t.Context()))
+	assert.NotEmpty(t, revoked.Load(), "Revoke sent the refresh token from the poll to the zone")
+}
+
 // TestRefreshRotationSurvivesCallerCancellation cancels the caller's context
 // while a rotating refresh is in flight at the zone and verifies the rotated
 // refresh token is still stored so subsequent refreshes succeed.
