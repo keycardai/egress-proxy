@@ -747,6 +747,61 @@ func TestThePollResumesAfterATransientFailure(t *testing.T) {
 	assert.Equal(t, 1, h.count(""), "device authorizations")
 }
 
+// TestThePollWaitsAsTheZoneAsks answers the first poll with each answer that
+// keeps the device authorization open and reads the wait before the next
+// poll. RFC 8628 section 3.5 sets the waits.
+func TestThePollWaitsAsTheZoneAsks(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		wantWait time.Duration
+		wantErr  string
+	}{
+		{name: "authorization_pending", wantWait: interval},
+		{
+			name: "slow_down", status: http.StatusBadRequest, body: `{"error":"slow_down"}`,
+			wantWait: interval + 5*time.Second,
+		},
+		{
+			name: "a 503", status: http.StatusServiceUnavailable, wantWait: interval,
+			wantErr: "poll for the owner's decision: zone returned HTTP 503",
+		},
+		{
+			name: "a 429", status: http.StatusTooManyRequests, wantWait: interval,
+			wantErr: "poll for the owner's decision: zone returned HTTP 429",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var first sync.Once
+			h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
+				if tc.status == 0 || r.URL.Path != fakeas.TokenPath {
+					return false
+				}
+				answered := false
+				first.Do(func() {
+					answered = true
+					if tc.body != "" {
+						w.Header().Set("Content-Type", "application/json")
+					}
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				})
+				return answered
+			}})
+			h.pending()
+			h.clock.advance(interval)
+			assert.Equal(t, tc.wantWait, h.polling(), "the wait before the next poll")
+			status := h.source.Status()
+			assert.Equal(t, delegation.StatePending, status.State)
+			assert.Equal(t, tc.wantErr, status.Error)
+		})
+	}
+}
+
 // echo answers path with a refusal whose code is code and whose description
 // is the secret form parameter the request sent.
 func echo(path, parameter, code string) func(http.ResponseWriter, *http.Request) bool {
@@ -1470,8 +1525,8 @@ func TestStartDropsAuthorizationAfterRevoke(t *testing.T) {
 	assert.Equal(t, delegation.StateRevoked, h.source.Status().State, "revoked must remain terminal")
 }
 
-// TestShutdownStopsPollInPending cancels Run's context while WaitForToken is
-// waiting and asserts Run returns promptly with the source still pending.
+// TestShutdownStopsPollInPending cancels Run's context while the poll loop
+// waits and asserts Run returns promptly with the source still pending.
 func TestShutdownStopsPollInPending(t *testing.T) {
 	t.Parallel()
 	clock := newClock()

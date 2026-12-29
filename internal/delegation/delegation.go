@@ -11,7 +11,10 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/netip"
 	"slices"
 	"sync"
@@ -51,6 +54,8 @@ const (
 	codeUnauthorizedClient        = "unauthorized_client"
 	codeInvalidTarget             = "invalid_target"
 	codeInsufficientAuthorization = "insufficient_authorization"
+	codeAuthorizationPending      = "authorization_pending"
+	codeSlowDown                  = "slow_down"
 )
 
 // knownOAuthCode returns code when it is a standard OAuth error code, or
@@ -61,7 +66,7 @@ func knownOAuthCode(code string) string {
 		codeInvalidTarget, codeInsufficientAuthorization,
 		"invalid_client", "invalid_request", "invalid_scope",
 		"unsupported_grant_type", "unsupported_token_type",
-		"authorization_pending", "slow_down",
+		codeAuthorizationPending, codeSlowDown,
 		"server_error", "temporarily_unavailable":
 		return code
 	default:
@@ -131,6 +136,10 @@ func isType[T error](err error) bool {
 // defaultPollInterval is the RFC 8628 section 3.2 default when a device
 // authorization response omits interval.
 const defaultPollInterval = 5 * time.Second
+
+// slowDownIncrement is what RFC 8628 section 3.5 adds to the interval on each
+// slow_down.
+const slowDownIncrement = 5 * time.Second
 
 // expirySkew is how long before its expiry a cached access token stops being
 // used. It covers the time the request takes to reach the upstream.
@@ -248,62 +257,11 @@ type flow struct {
 	err error
 	// auth is the zone's answer. It is nil until the zone answers.
 	auth *oauth.DeviceAuthorization
-	// cancel stops the request and the poll. It is nil until Run claims the
-	// flow.
+	// cancel stops the device authorization request and the waits between
+	// polls, but never a poll request. Run sets it when it serves the flow.
 	cancel context.CancelFunc
-	// ended is the Done channel of the context that cancel ends.
-	ended <-chan struct{}
-	// polling is true while a poll request is in flight. NEVER cancel the
-	// flow then. The zone can have issued tokens in answer to the request,
-	// and the proxy must see them to revoke them. pollClock cancels the flow
-	// at its next wait.
-	polling bool
 	// done closes when Run is finished with the flow.
 	done chan struct{}
-}
-
-// pollClock is the clock of the device client. The SDK calls After only
-// between two poll requests. pollClock sets flow.polling when a wait ends and
-// clears it when the next wait starts.
-type pollClock struct{ s *Source }
-
-func (c pollClock) Now() time.Time { return c.s.clock.Now() }
-
-// After returns a channel that fires after wait on the source's clock. For a
-// flow that is not Source.flow, it cancels the flow and returns a channel that
-// never fires. The SDK then returns ctx.Err() without sending a request.
-func (c pollClock) After(wait time.Duration) <-chan time.Time {
-	source := c.s
-	source.mu.Lock()
-	next := source.running
-	if next == nil {
-		source.mu.Unlock()
-		return source.clock.After(wait)
-	}
-	if source.flow != next {
-		next.cancel()
-		source.mu.Unlock()
-		return nil
-	}
-	next.polling = false
-	source.mu.Unlock()
-
-	fired := source.clock.After(wait)
-	out := make(chan time.Time, 1)
-	go func() {
-		select {
-		case now := <-fired:
-			source.mu.Lock()
-			deliver := source.flow == next
-			next.polling = deliver
-			source.mu.Unlock()
-			if deliver {
-				out <- now
-			}
-		case <-next.ended:
-		}
-	}()
-	return out
 }
 
 // Source supplies credentials from the device grant. It satisfies
@@ -316,8 +274,11 @@ type Source struct {
 	device      *oauth.DeviceAuthorizationClient
 	clock       oauth.DeviceClock
 	onChange    func(State)
-	// wake tells Run that a flow waits to be claimed.
-	wake chan struct{}
+	// start hands Run each flow that begin makes. It holds at most one: begin
+	// makes a flow only when Source.flow is nil or answered, and a queued
+	// flow stays Source.flow and unanswered until Run serves it or Revoke
+	// ends the delegation for good.
+	start chan *flow
 	// onWait, when set, runs before a caller blocks on a flow's ready.
 	onWait func()
 
@@ -367,28 +328,28 @@ func New(opts Options) (*Source, error) {
 	if clock == nil {
 		clock = systemClock{}
 	}
-	source := &Source{
-		zoneURL:     opts.ZoneURL,
-		approvalURL: opts.ApprovalURL,
-		describe:    fmt.Sprintf("a Keycard device delegation at %s, %s", opts.ZoneURL, client.Mechanism),
-		client:      client,
-		clock:       clock,
-		onChange:    opts.OnChange,
-		wake:        make(chan struct{}, 1),
-		refreshing:  semaphore.NewWeighted(1),
-		state:       StateUnauthorized,
-		cache:       map[string]token{},
-	}
-	source.device, err = oauth.NewDeviceAuthorizationClient(opts.ZoneURL,
+	device, err := oauth.NewDeviceAuthorizationClient(opts.ZoneURL,
 		oauth.WithDeviceCredential(client.Application),
 		oauth.WithDeviceHTTPClient(client.HTTP),
 		oauth.WithDeviceRequestTimeout(client.Timeout),
-		oauth.WithDeviceClock(pollClock{source}),
+		oauth.WithDeviceClock(clock),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("configure the device delegation: %w", err)
 	}
-	return source, nil
+	return &Source{
+		zoneURL:     opts.ZoneURL,
+		approvalURL: opts.ApprovalURL,
+		describe:    fmt.Sprintf("a Keycard device delegation at %s, %s", opts.ZoneURL, client.Mechanism),
+		client:      client,
+		device:      device,
+		clock:       clock,
+		onChange:    opts.OnChange,
+		start:       make(chan *flow, 1),
+		refreshing:  semaphore.NewWeighted(1),
+		state:       StateUnauthorized,
+		cache:       map[string]token{},
+	}, nil
 }
 
 type systemClock struct{}
@@ -449,10 +410,8 @@ func (s *Source) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-s.wake:
-		}
-		if next, flowCtx := s.claim(ctx); next != nil {
-			s.serve(flowCtx, next)
+		case next := <-s.start:
+			s.serve(ctx, next)
 		}
 	}
 }
@@ -472,8 +431,8 @@ func (s *Source) Authorize(ctx context.Context) error {
 // Revoke ends the grant. It moves to StateRevoked and drops the cached access
 // tokens before it waits for the poll or an in-flight refresh, so no request
 // uses the grant after Revoke begins. A poll request in flight runs to its
-// answer. A refresh token it returns is the one Revoke revokes at the zone. If the zone call fails, the token
-// stays and the next Revoke retries it.
+// answer. A refresh token it returns is the one Revoke revokes at the zone.
+// If the zone call fails, the token stays and the next Revoke retries it.
 func (s *Source) Revoke(ctx context.Context) error {
 	s.mu.Lock()
 	var running chan struct{}
@@ -601,7 +560,7 @@ func (s *Source) begin(from ...State) (*flow, State) {
 	s.enter(StatePending, lastErr)
 	s.flow = &flow{generation: s.generation, ready: make(chan struct{}), done: make(chan struct{})}
 	select {
-	case s.wake <- struct{}{}:
+	case s.start <- s.flow:
 	default:
 	}
 	return s.flow, s.state
@@ -629,40 +588,33 @@ func answered(next *flow) bool {
 	}
 }
 
-// claim hands Run the flow of StatePending when no Run has it yet.
-func (s *Source) claim(ctx context.Context) (*flow, context.Context) {
+// serve requests the device authorization of next and polls until the owner
+// decides, the authorization expires, the flow ends or ctx ends.
+func (s *Source) serve(ctx context.Context, next *flow) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	next := s.flow
-	if next == nil || next.cancel != nil {
-		return nil, nil
+	if s.flow != next {
+		s.mu.Unlock()
+		return
 	}
 	flowCtx, cancel := context.WithCancel(ctx)
-	next.cancel, next.ended = cancel, flowCtx.Done()
+	next.cancel = cancel
 	s.running = next
-	return next, flowCtx
-}
-
-// serve requests the device authorization of next and polls until the owner
-// decides, the authorization expires or ctx ends.
-func (s *Source) serve(ctx context.Context, next *flow) {
+	s.mu.Unlock()
 	defer func() {
-		next.cancel()
+		cancel()
 		s.mu.Lock()
-		if s.running == next {
-			s.running = nil
-		}
+		s.running = nil
 		s.mu.Unlock()
 		close(next.done)
 	}()
 
 	// The request omits resource. The owner consents to the resources the zone
 	// holds for this client.
-	reqCtx, cancel := context.WithTimeout(ctx, s.client.Timeout)
+	reqCtx, cancelReq := context.WithTimeout(flowCtx, s.client.Timeout)
 	auth, err := s.device.RequestDeviceAuthorization(reqCtx, oauth.DeviceAuthorizationRequest{Scopes: scopes()})
-	cancel()
+	cancelReq()
 	if s.started(next, auth, err) {
-		s.poll(ctx, next)
+		s.poll(ctx, flowCtx, *auth, next)
 	}
 }
 
@@ -695,72 +647,133 @@ func (s *Source) answer(next *flow, err error) {
 	close(next.ready)
 }
 
-// poll waits for the owner's decision on next. After a network failure, a
-// 5xx or a 429 it resumes with the interval the failure names. The SDK ends
-// the wait with expired_token once the next poll would start after
-// ExpiresAt.
-func (s *Source) poll(ctx context.Context, next *flow) {
-	var resume []oauth.WaitForTokenOption
+// poll asks the zone for the owner's decision on next until the zone gives
+// it, the authorization expires, or flowCtx or ctx ends. It waits the
+// interval before each poll request, as RFC 8628 section 3.5 asks. Each poll
+// request runs on ctx. NEVER send one on flowCtx: the zone can issue tokens in
+// answer to a request, and Revoke must see them to revoke them. Revoke ends
+// flowCtx, which stops the loop at its next wait.
+func (s *Source) poll(ctx, flowCtx context.Context, auth oauth.DeviceAuthorization, next *flow) {
+	expired := &oauth.OAuthError{ErrorCode: codeExpiredToken}
+	interval := pollIntervalOf(auth.Interval)
 	for {
-		response, err := s.device.WaitForToken(ctx, *next.auth, resume...)
-		var transient *oauth.DevicePollError
-		if !errors.As(err, &transient) || ctx.Err() != nil || !s.retry(next, err) {
-			s.settle(ctx, next, response, err)
+		// The next poll would start after the device code expires.
+		if interval > auth.ExpiresAt.Sub(s.clock.Now()) {
+			s.settle(next, nil, expired)
 			return
 		}
-		resume = []oauth.WaitForTokenOption{oauth.WithStartInterval(transient.Interval)}
+		select {
+		case <-flowCtx.Done():
+			return
+		case <-s.clock.After(interval):
+		}
+		if s.clock.Now().After(auth.ExpiresAt) {
+			s.settle(next, nil, expired)
+			return
+		}
+		response, err := s.device.PollToken(ctx, auth)
+		if ctx.Err() != nil {
+			return
+		}
+		wait, again := backoff(interval, err)
+		if !again {
+			s.settle(next, response, err)
+			return
+		}
+		s.note(next, err)
+		interval = wait
 	}
 }
 
-// retry records a transient poll failure of next. It returns true when next
-// is Source.flow and the poll goes on.
-func (s *Source) retry(next *flow, err error) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	next.polling = false
-	if s.flow != next {
+// backoff returns the wait before the next poll after a poll that failed with
+// err, and false when err is the zone's final answer. It follows RFC 8628
+// section 3.5. authorization_pending keeps the interval, slow_down adds 5 s,
+// and a network failure doubles it. A 5xx or a 429 keeps the interval.
+func backoff(interval time.Duration, err error) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if status := statusOf(err); status >= http.StatusInternalServerError || status == http.StatusTooManyRequests {
+		return interval, true
+	}
+	switch code := oauthCode(err); {
+	case code == codeAuthorizationPending:
+		return interval, true
+	case code == codeSlowDown:
+		return interval + slowDownIncrement, true
+	case code == "" && isNetwork(err):
+		return interval + interval, true
+	default:
+		return 0, false
+	}
+}
+
+// statusOf is the HTTP status of the zone answer in err, or 0 when err does
+// not hold one.
+func statusOf(err error) int {
+	if zoneErr, ok := errors.AsType[*oauth.OAuthError](err); ok {
+		return zoneErr.Status
+	}
+	if httpErr, ok := errors.AsType[*oauth.HTTPError](err); ok {
+		return httpErr.Status
+	}
+	return 0
+}
+
+// oauthCode is the OAuth error code in err, or "" when err does not hold one.
+func oauthCode(err error) string {
+	if zoneErr, ok := errors.AsType[*oauth.OAuthError](err); ok {
+		return zoneErr.ErrorCode
+	}
+	return ""
+}
+
+// isNetwork reports whether err is a transport failure, including a request
+// timeout, and not an answer from the zone.
+func isNetwork(err error) bool {
+	if _, ok := errors.AsType[*oauth.HTTPError](err); ok {
 		return false
 	}
-	s.lastErr = failed(errPoll, err).Error()
-	return true
+	_, ok := errors.AsType[net.Error](err)
+	return ok || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// settle moves the state out of StatePending with the result of the poll. It
-// keeps the refresh token of an approval and discards the access token. After
-// Revoke it keeps the refresh token for Revoke to revoke.
-func (s *Source) settle(ctx context.Context, next *flow, response *oauth.TokenResponse, err error) {
+// note records a poll failure that the loop retries in Status.Error. It
+// records nothing for authorization_pending and slow_down, or when next has
+// ended.
+func (s *Source) note(next *flow, err error) {
+	if code := oauthCode(err); code == codeAuthorizationPending || code == codeSlowDown {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flow == next {
+		s.lastErr = failed(errPoll, err).Error()
+	}
+}
+
+// settle moves the state out of StatePending with the final result of the
+// poll. It keeps the refresh token of an approval and discards the access
+// token. After Revoke it keeps the refresh token for Revoke to revoke. Only an
+// expiry lets a request start another device authorization.
+func (s *Source) settle(next *flow, response *oauth.TokenResponse, err error) {
 	s.mu.Lock()
 	defer s.unlock()
-	approved := err == nil && response != nil && response.RefreshToken != ""
-	if s.state == StateRevoked {
+	approved := err == nil && response.RefreshToken != ""
+	switch code := oauthCode(err); {
+	case s.state == StateRevoked:
 		if approved {
 			s.refreshToken = response.RefreshToken
 		}
-		return
-	}
-	// A poll that the shutdown stopped decides nothing.
-	if s.generation != next.generation || ctx.Err() != nil {
-		return
-	}
-	switch {
+	case s.generation != next.generation:
 	case approved:
 		s.leave(StateAuthorized, "")
 		s.refreshToken = response.RefreshToken
 	case err == nil:
 		s.leave(StateDenied, errNoRefreshToken.Error())
-	default:
-		s.settleFailure(err)
-	}
-}
-
-// settleFailure ends the device authorization after a final poll error. Only
-// an expiry lets a request start another one. The caller holds s.mu.
-func (s *Source) settleFailure(err error) {
-	zoneErr, _ := errors.AsType[*oauth.OAuthError](err)
-	switch {
-	case zoneErr != nil && zoneErr.ErrorCode == codeExpiredToken:
+	case code == codeExpiredToken:
 		s.leave(StateUnauthorized, failed(errPoll, err).Error())
-	case zoneErr != nil && zoneErr.ErrorCode == codeAccessDenied:
+	case code == codeAccessDenied:
 		s.leave(StateDenied, errRefused.Error())
 	default:
 		s.leave(StateDenied, failed(errPoll, err).Error())
@@ -775,15 +788,14 @@ func (s *Source) leave(state State, lastErr string) {
 }
 
 // enter moves to state. It ends the device authorization of StatePending and
-// drops every cached access token. It does not cancel a flow whose poll
-// request is in flight. The caller holds s.mu and calls s.unlock to deliver
-// the change.
+// drops every cached access token. The caller holds s.mu and calls s.unlock
+// to deliver the change.
 func (s *Source) enter(state State, lastErr string) {
 	s.state = state
 	s.generation++
 	if s.flow != nil {
 		s.answer(s.flow, fmt.Errorf("%w: it is %s", ErrConflict, state))
-		if s.flow.cancel != nil && !s.flow.polling {
+		if s.flow.cancel != nil {
 			s.flow.cancel()
 		}
 		s.flow = nil

@@ -51,10 +51,8 @@ func TestSettleSavesRefreshTokenAfterRevoke(t *testing.T) {
 	require.NoError(t, source.Revoke(t.Context()))
 	assert.Equal(t, StateRevoked, source.Status().State)
 
-	// Simulate an approved poll whose context was cancelled by Revoke.
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	source.settle(cancelled, &flow{}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
+	// An approved poll that finishes after Revoke.
+	source.settle(&flow{}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
 	assert.Equal(t, StateRevoked, source.Status().State, "revoked stays terminal")
 
 	require.NoError(t, source.Revoke(t.Context()))
@@ -109,9 +107,7 @@ func TestRevokeWaitsForPollToSettle(t *testing.T) {
 		require.FailNow(t, "Revoke did not cancel the active poll")
 	}
 
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	source.settle(cancelled, &flow{}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
+	source.settle(&flow{}, &oauth.TokenResponse{RefreshToken: lateToken}, nil)
 	close(pollDone)
 
 	select {
@@ -211,6 +207,41 @@ func TestConcurrentFailedStartSendsOneRequestAndRespectsContext(t *testing.T) {
 		require.ErrorIs(t, callErr, credential.ErrExchangeFailed, "caller %d", i)
 	}
 	assert.Equal(t, int32(1), deviceCalls.Load(), "only one device authorization request reached the zone")
+}
+
+// TestRunSkipsAFlowRevokeEnded queues a flow while Run is not reading, then
+// revokes. Serving the queued flow must not send a device authorization
+// request, because nobody would see its user code.
+func TestRunSkipsAFlowRevokeEnded(t *testing.T) {
+	t.Parallel()
+	const clientID, clientSecret = "egress-proxy", "client-secret-value"
+	var deviceCalls atomic.Int32
+	zone := fakeas.New(fakeas.Options{ClientSecrets: map[string]string{clientID: clientSecret}})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fakeas.DevicePath {
+			deviceCalls.Add(1)
+		}
+		zone.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	source, err := New(Options{ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots})
+	require.NoError(t, err)
+
+	authorizeCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Error(t, source.Authorize(authorizeCtx), "Authorize stops with its context")
+	require.NoError(t, source.Revoke(t.Context()))
+
+	select {
+	case queued := <-source.start:
+		source.serve(t.Context(), queued)
+	default:
+		require.FailNow(t, "Authorize queued no flow")
+	}
+	assert.Equal(t, int32(0), deviceCalls.Load(), "device authorization requests")
+	assert.Equal(t, StateRevoked, source.Status().State)
 }
 
 // TestRevokeClearsCache checks that Revoke drops every cached access token
