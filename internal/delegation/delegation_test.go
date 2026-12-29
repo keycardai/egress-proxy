@@ -1792,3 +1792,75 @@ func TestZoneFailuresNameAFixedPhrase(t *testing.T) {
 		})
 	}
 }
+
+// TestAZoneThatStopsAnsweringSpendsOneBudget holds one kind of zone request
+// until the client gives up. The budget is far below zone.DefaultTimeout, so
+// a call that returns within a second shows that Options.Timeout bounds it.
+func TestAZoneThatStopsAnsweringSpendsOneBudget(t *testing.T) {
+	t.Parallel()
+	const budget = 200 * time.Millisecond
+	ask := func(h *harness) error {
+		_, err := h.credential(resource)
+		return err
+	}
+	tests := []struct {
+		name string
+		path string
+		// grant, when set, holds only token requests of this grant type.
+		grant      string
+		authorized bool
+		call       func(h *harness) error
+		wantIs     error
+		wantErr    string
+	}{
+		{
+			name: "the device authorization request", path: fakeas.DevicePath, call: ask,
+			wantIs:  credential.ErrExchangeFailed,
+			wantErr: credential.ErrExchangeFailed.Error() + ": request a device authorization: zone request timed out",
+		},
+		{
+			name: "a refresh", path: fakeas.TokenPath, grant: grantRefresh, authorized: true, call: ask,
+			wantIs:  credential.ErrExchangeFailed,
+			wantErr: credential.ErrExchangeFailed.Error() + ": refresh the grant: zone request timed out",
+		},
+		{
+			name: "a revocation", path: fakeas.RevokePath, authorized: true,
+			call:    func(h *harness) error { return h.source.Revoke(h.t.Context()) },
+			wantErr: "revoke the grant at the zone: zone request timed out",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// The server does not always see the client hang up, so the test
+			// releases a held request before the server closes.
+			release := make(chan struct{})
+			h := newHarness(t, setup{timeout: budget, front: func(_ http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != tc.path {
+					return false
+				}
+				if tc.grant != "" && (r.ParseForm() != nil || r.PostForm.Get("grant_type") != tc.grant) {
+					return false
+				}
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+				return true
+			}})
+			t.Cleanup(func() { close(release) })
+			if tc.authorized {
+				h.authorized()
+			}
+			start := time.Now()
+			err := tc.call(h)
+			elapsed := time.Since(start)
+			require.Error(t, err)
+			if tc.wantIs != nil {
+				require.ErrorIs(t, err, tc.wantIs)
+			}
+			assert.Equal(t, tc.wantErr, err.Error())
+			assert.Less(t, elapsed, time.Second, "the call returns within the budget")
+		})
+	}
+}
