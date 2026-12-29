@@ -244,6 +244,74 @@ func TestRunSkipsAFlowRevokeEnded(t *testing.T) {
 	assert.Equal(t, StateRevoked, source.Status().State)
 }
 
+// TestAStoppedSourceAnswersAtOnce checks that a request after Run stops gets
+// delegation_pending at once, without a device authorization request. A caller
+// that waits on a flow nobody serves blocks until its 5 s context ends and
+// fails the test. In the queued row, a caller already waits on a flow Run never
+// served.
+func TestAStoppedSourceAnswersAtOnce(t *testing.T) {
+	t.Parallel()
+	const clientID, clientSecret = "egress-proxy", "client-secret-value"
+	const resource = "https://api.example.com"
+	tests := []struct {
+		name   string
+		queued bool
+	}{
+		{name: "no flow when Run stops"},
+		{name: "a flow queued when Run stops", queued: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var deviceCalls atomic.Int32
+			zone := fakeas.New(fakeas.Options{ClientSecrets: map[string]string{clientID: clientSecret}})
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == fakeas.DevicePath {
+					deviceCalls.Add(1)
+				}
+				zone.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			source, err := New(Options{ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots})
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			t.Cleanup(cancel)
+
+			waiter := make(chan error, 1)
+			if tc.queued {
+				queueCtx, cancelQueue := context.WithCancel(t.Context())
+				cancelQueue()
+				require.Error(t, source.Authorize(queueCtx), "Authorize stops with its context")
+				waiting := make(chan struct{})
+				source.onWait = sync.OnceFunc(func() { close(waiting) })
+				go func() {
+					_, waitErr := source.Credential(ctx, resource)
+					waiter <- waitErr
+				}()
+				select {
+				case <-waiting:
+				case <-ctx.Done():
+					require.FailNow(t, "the caller did not wait on the queued flow")
+				}
+			}
+
+			runCtx, cancelRun := context.WithCancel(t.Context())
+			cancelRun()
+			require.NoError(t, source.Run(runCtx))
+
+			if tc.queued {
+				require.ErrorIs(t, <-waiter, credential.ErrDelegationPending, "the caller waiting on the queued flow")
+			}
+			_, err = source.Credential(ctx, resource)
+			require.ErrorIs(t, err, credential.ErrDelegationPending, "a caller after Run stops")
+			assert.Equal(t, int32(0), deviceCalls.Load(), "device authorization requests")
+			assert.Equal(t, StateUnauthorized, source.Status().State)
+		})
+	}
+}
+
 // TestRevokeClearsCache checks that Revoke drops every cached access token
 // whether or not the zone call happens, and when the zone refuses it.
 func TestRevokeClearsCache(t *testing.T) {

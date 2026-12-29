@@ -151,6 +151,7 @@ var ErrConflict = errors.New("the delegation state does not allow a new device a
 var (
 	errNoRefreshToken = errors.New("the zone approved the device authorization without a refresh token")
 	errRefused        = errors.New("the owner refused the device authorization")
+	errStopped        = errors.New("the delegation source stopped")
 )
 
 // These name the step of a zone failure. Every error and Status.Error that
@@ -297,6 +298,9 @@ type Source struct {
 	flow *flow
 	// running is the flow Run is serving, which can outlive StatePending.
 	running *flow
+	// stopped is true once Run has returned. begin does not start a flow
+	// after that, because nothing serves it.
+	stopped bool
 	// refreshToken is the grant. Only refresh uses it, and only in
 	// StateAuthorized. In StateRevoked it is the token Revoke has yet to
 	// revoke at the zone.
@@ -403,16 +407,18 @@ func (s *Source) Pending() (Pending, bool) {
 }
 
 // Run requests and polls each device authorization the source starts. It
-// returns nil when ctx ends.
+// returns nil when ctx ends. From then on, a request that finds no grant gets
+// delegation_pending at once.
 func (s *Source) Run(ctx context.Context) error {
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			return nil
 		case next := <-s.start:
 			s.serve(ctx, next)
 		}
 	}
+	s.stop()
+	return nil
 }
 
 // Authorize starts a device authorization from StateUnauthorized or
@@ -528,7 +534,7 @@ func (s *Source) ask(ctx context.Context) error {
 	}
 	err := s.wait(ctx, next)
 	switch {
-	case err == nil:
+	case err == nil, errors.Is(err, errStopped):
 		return credential.ErrDelegationPending
 	case errors.Is(err, ErrConflict):
 		// Revoke ended the flow before the zone answered.
@@ -538,16 +544,30 @@ func (s *Source) ask(ctx context.Context) error {
 	}
 }
 
+// stop marks the source stopped. If Run never served the flow of
+// StatePending, stop answers its waiters with errStopped and returns to
+// StateUnauthorized.
+func (s *Source) stop() {
+	s.mu.Lock()
+	defer s.unlock()
+	s.stopped = true
+	if s.flow == nil || answered(s.flow) {
+		return
+	}
+	s.answer(s.flow, errStopped)
+	s.enter(StateUnauthorized, s.lastErr)
+}
+
 // begin returns the flow a caller waits on. It is the flow whose request is in
-// flight, or a new flow when the state is one of from. Otherwise it returns
-// nil and the state.
+// flight, or a new flow when the state is one of from and Run has not
+// stopped. Otherwise it returns nil and the state.
 func (s *Source) begin(from ...State) (*flow, State) {
 	s.mu.Lock()
 	defer s.unlock()
 	if s.flow != nil && !answered(s.flow) {
 		return s.flow, s.state
 	}
-	if !slices.Contains(from, s.state) {
+	if s.stopped || !slices.Contains(from, s.state) {
 		return nil, s.state
 	}
 	// The last error stays visible while a device authorization that follows
