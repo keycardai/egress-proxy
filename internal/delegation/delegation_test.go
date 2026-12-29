@@ -753,13 +753,23 @@ func TestThePollResumesAfterATransientFailure(t *testing.T) {
 func TestThePollWaitsAsTheZoneAsks(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name     string
-		status   int
-		body     string
+		name   string
+		status int
+		body   string
+		// raw, when set, is written to the connection in place of an answer,
+		// and the connection closes.
+		raw      string
 		wantWait time.Duration
 		wantErr  string
 	}{
 		{name: "authorization_pending", wantWait: interval},
+		{
+			name: "authorization_pending cut before its chunked trailer",
+			raw: "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n" +
+				"Transfer-Encoding: chunked\r\n\r\n21\r\n{\"error\":\"authorization_pending\"}\r\n0\r\n",
+			wantWait: 2 * interval,
+			wantErr:  "poll for the owner's decision: zone request failed",
+		},
 		{
 			name: "slow_down", status: http.StatusBadRequest, body: `{"error":"slow_down"}`,
 			wantWait: interval + 5*time.Second,
@@ -778,12 +788,16 @@ func TestThePollWaitsAsTheZoneAsks(t *testing.T) {
 			t.Parallel()
 			var first sync.Once
 			h := newHarness(t, setup{front: func(w http.ResponseWriter, r *http.Request) bool {
-				if tc.status == 0 || r.URL.Path != fakeas.TokenPath {
+				if (tc.status == 0 && tc.raw == "") || r.URL.Path != fakeas.TokenPath {
 					return false
 				}
 				answered := false
 				first.Do(func() {
 					answered = true
+					if tc.raw != "" {
+						writeRaw(w, tc.raw)
+						return
+					}
 					if tc.body != "" {
 						w.Header().Set("Content-Type", "application/json")
 					}
@@ -800,6 +814,22 @@ func TestThePollWaitsAsTheZoneAsks(t *testing.T) {
 			assert.Equal(t, tc.wantErr, status.Error)
 		})
 	}
+}
+
+// writeRaw writes raw to the connection of w and closes it.
+func writeRaw(w http.ResponseWriter, raw string) {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	conn, buf, err := hijacker.Hijack()
+	if err != nil {
+		return
+	}
+	_, _ = buf.WriteString(raw)
+	_ = buf.Flush()
+	_ = conn.Close()
 }
 
 // echo answers path with a refusal whose code is code and whose description

@@ -2,6 +2,7 @@ package zone_test
 
 import (
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -140,6 +141,88 @@ func TestClientRefusesUnsafeResponses(t *testing.T) {
 }
 
 // TestADeniedZoneAddressIsNotDialed checks the deny list on the zone leg. A
+// TestTransportFailuresAreMarked checks which failures wrap ErrTransport. A
+// caller retries a failure that wraps it. An answer from the zone must not wrap
+// it.
+func TestTransportFailuresAreMarked(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		handler       http.HandlerFunc
+		wantTransport bool
+		wantErr       error
+	}{
+		{
+			name:    "a whole answer",
+			handler: func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") },
+		},
+		{
+			name:          "the connection closes before an answer",
+			handler:       hijack(""),
+			wantTransport: true,
+		},
+		{
+			name: "the answer ends before its chunked trailer",
+			handler: hijack("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n" +
+				"Transfer-Encoding: chunked\r\n\r\n21\r\n{\"error\":\"authorization_pending\"}\r\n0\r\n"),
+			wantTransport: true,
+		},
+		{
+			name: "the answer is larger than the limit",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, strings.Repeat("a", 1<<20+1))
+			},
+			wantErr: zone.ErrTooLarge,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewTLSServer(tc.handler)
+			t.Cleanup(server.Close)
+			roots := x509.NewCertPool()
+			roots.AddCert(server.Certificate())
+			client, err := zone.New(zone.Options{
+				ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
+			})
+			require.NoError(t, err, "New")
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, nil)
+			require.NoError(t, err)
+			resp, err := client.HTTP.Do(req)
+			if err == nil {
+				_, err = io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+			}
+			assert.Equal(t, tc.wantTransport, errors.Is(err, zone.ErrTransport), "marked as a transport failure: %v", err)
+			switch {
+			case tc.wantErr != nil:
+				require.ErrorIs(t, err, tc.wantErr)
+			case !tc.wantTransport:
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// hijack answers with raw bytes and closes the connection.
+func hijack(raw string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		conn, buf, err := hijacker.Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = buf.WriteString(raw)
+		_ = buf.Flush()
+		_ = conn.Close()
+	}
+}
+
 // denied address reaches no socket, so the client secret is never offered.
 func TestADeniedZoneAddressIsNotDialed(t *testing.T) {
 	t.Parallel()

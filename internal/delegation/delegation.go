@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -725,13 +724,17 @@ func oauthCode(err error) string {
 }
 
 // isNetwork reports whether err is a transport failure, including a request
-// timeout, and not an answer from the zone.
+// timeout, and not an answer from the zone. The zone client marks every
+// failure to send a request or read its answer with zone.ErrTransport. A
+// net.Error covers what http.Client reports itself: a redirect it refused,
+// and a Client.Timeout while reading the body, whose error does not wrap the
+// read error.
 func isNetwork(err error) bool {
-	if _, ok := errors.AsType[*oauth.HTTPError](err); ok {
-		return false
+	if errors.Is(err, zone.ErrTransport) {
+		return true
 	}
 	_, ok := errors.AsType[net.Error](err)
-	return ok || errors.Is(err, io.ErrUnexpectedEOF)
+	return ok
 }
 
 // note records a poll failure that the loop retries in Status.Error. It

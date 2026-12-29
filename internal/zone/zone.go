@@ -52,6 +52,10 @@ var (
 	ErrRedirect = errors.New("the zone redirected the request")
 	// ErrTooLarge reports that a zone response exceeded the 1 MiB limit.
 	ErrTooLarge = errors.New("the zone answered with more than 1 MiB")
+	// ErrTransport reports that a request did not reach the zone or that its
+	// answer did not arrive whole. The same request can succeed on a retry.
+	// ErrTooLarge does not wrap it.
+	ErrTransport = errors.New("reach the zone")
 )
 
 // Options configures a Client. Exactly one of WorkloadTokenFile and
@@ -220,7 +224,7 @@ func (g guard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	response, err := g.base.RoundTrip(req)
 	if err != nil {
-		return nil, fmt.Errorf("reach the zone: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrTransport, err)
 	}
 	response.Body = &limitedBody{body: response.Body, left: maxResponseSize}
 	return response, nil
@@ -246,11 +250,15 @@ func (b *limitedBody) Read(buf []byte) (int, error) {
 	if b.left < 0 {
 		return 0, ErrTooLarge
 	}
-	if err != nil {
+	switch {
+	case err == nil:
+		return read, nil
+	case errors.Is(err, io.EOF):
 		//nolint:wrapcheck // io.EOF must stay unwrapped so a reader stops
 		return read, err
+	default:
+		return read, fmt.Errorf("%w: read the answer: %w", ErrTransport, err)
 	}
-	return read, nil
 }
 
 func (b *limitedBody) Close() error {
