@@ -244,6 +244,83 @@ func TestRunSkipsAFlowRevokeEnded(t *testing.T) {
 	assert.Equal(t, StateRevoked, source.Status().State)
 }
 
+// TestAuthorizeJoinsADeviceAuthorizationInFlight holds the zone's answer to a
+// device authorization that a request started. Authorize must wait for that
+// answer instead of answering ErrConflict, so the operator gets the user code
+// and the zone gets one request.
+func TestAuthorizeJoinsADeviceAuthorizationInFlight(t *testing.T) {
+	t.Parallel()
+	const (
+		clientID     = "egress-proxy"
+		clientSecret = "client-secret-value"
+		resource     = "https://api.example.com"
+	)
+
+	deviceArrived := make(chan struct{})
+	releaseDevice := make(chan struct{})
+	var deviceCalls atomic.Int32
+	zone := fakeas.New(fakeas.Options{
+		ClientSecrets: map[string]string{clientID: clientSecret},
+	})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == fakeas.DevicePath && deviceCalls.Add(1) == 1 {
+			close(deviceArrived)
+			<-releaseDevice
+		}
+		zone.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	release := sync.OnceFunc(func() { close(releaseDevice) })
+	t.Cleanup(release)
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+
+	source, err := New(Options{
+		ZoneURL: server.URL, ClientID: clientID, ClientSecret: clientSecret, Roots: roots,
+	})
+	require.NoError(t, err)
+	waiting := make(chan struct{}, 2)
+	source.onWait = func() { waiting <- struct{}{} }
+	runCtx, stopRun := context.WithCancel(t.Context())
+	defer stopRun()
+	go func() { _ = source.Run(runCtx) }()
+
+	credentialErr := make(chan error, 1)
+	go func() {
+		_, cErr := source.Credential(t.Context(), resource)
+		credentialErr <- cErr
+	}()
+	select {
+	case <-deviceArrived:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the device authorization did not reach the zone")
+	}
+	authorizeErr := make(chan error, 1)
+	go func() { authorizeErr <- source.Authorize(t.Context()) }()
+	for range 2 {
+		select {
+		case <-waiting:
+		case aErr := <-authorizeErr:
+			require.FailNow(t, "Authorize returned before the zone answered", "%v", aErr)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "Credential and Authorize did not both wait for the zone")
+		}
+	}
+
+	release()
+	select {
+	case aErr := <-authorizeErr:
+		require.NoError(t, aErr, "Authorize")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "Authorize did not return after the zone answered")
+	}
+	require.ErrorIs(t, <-credentialErr, credential.ErrDelegationPending, "Credential")
+	status := source.Status()
+	assert.Equal(t, StatePending, status.State)
+	assert.NotEmpty(t, status.UserCode, "the status has the user code")
+	assert.Equal(t, int32(1), deviceCalls.Load(), "device authorization requests")
+}
+
 // TestRevokeClearsCache checks that Revoke drops every cached access token
 // whether or not the zone call happens, and when the zone refuses it.
 func TestRevokeClearsCache(t *testing.T) {
