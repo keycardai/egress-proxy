@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.0](https://github.com/keycardai/egress-proxy/compare/v0.3.1...v0.4.0) (2026-12-29)
+
+
+### Features
+
+* **config:** identity.delegation selects device_code mode (ECO-639) ([#100](https://github.com/keycardai/egress-proxy/issues/100)) ([e94b3aa](https://github.com/keycardai/egress-proxy/commit/e94b3aa0c8862d26343ff0fd59364e7635d2ad36))
+* **delegation:** hold a device grant in memory and refresh per resource (ECO-640) ([#101](https://github.com/keycardai/egress-proxy/issues/101)) ([56ac742](https://github.com/keycardai/egress-proxy/commit/56ac742af318cc76d8325ad77f0a6b8b8706bb51))
+* **proxy:** 511 for pending delegation, admin routes and delegation CLI (ECO-641) ([#102](https://github.com/keycardai/egress-proxy/issues/102)) ([bb11209](https://github.com/keycardai/egress-proxy/commit/bb112099704c6ce185d195417fe336402424c11c))
+
 ## [0.3.1](https://github.com/keycardai/egress-proxy/compare/v0.3.0...v0.3.1) (2026-12-15)
 
 
