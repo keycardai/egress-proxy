@@ -101,8 +101,10 @@ type Issued struct {
 
 // IssuedFromToken is the credential of a token response. For a Bearer token
 // it holds only the access token, which goes where the endpoint placement
-// says. For any other token_type it also holds the response, which says
-// where the credential goes.
+// says. For any other token_type it also holds a copy of the response, which
+// says where the credential goes. The copy drops refresh_token. An Issued
+// can be cached, and it goes to the request path. Only the source that
+// requested the token keeps the refresh token.
 func IssuedFromToken(response *oauth.TokenResponse) Issued {
 	if placedByEndpoint(response.TokenType) {
 		return Issued{Value: response.AccessToken}
